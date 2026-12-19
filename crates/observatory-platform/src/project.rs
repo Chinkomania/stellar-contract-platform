@@ -141,6 +141,9 @@ pub struct ApiSection {
     /// Optional file path for persistent webhook subscriptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Reverse proxies whose forwarding headers are trusted.
+    #[serde(default)]
+    pub trusted_proxies: crate::config::TrustedProxyConfig,
 }
 
 fn default_true() -> bool {
@@ -155,6 +158,7 @@ impl Default for ApiSection {
             route_limits: BTreeMap::new(),
             cors: CorsSection::default(),
             webhook_store_path: None,
+            trusted_proxies: crate::config::TrustedProxyConfig::default(),
         }
     }
 }
@@ -311,6 +315,8 @@ pub struct ResolvedApi {
     pub route_limits: BTreeMap<String, RateLimitConfig>,
     /// Effective CORS policy.
     pub cors: ResolvedCors,
+    /// Trusted reverse-proxy CIDR ranges.
+    pub trusted_proxies: Vec<String>,
 }
 
 /// CI settings in the resolved configuration view.
@@ -397,6 +403,7 @@ impl ProjectConfig {
         }
         self.rpc_timeouts()?;
         self.rpc_max_response_bytes()?;
+        self.trusted_proxies().validate()?;
         self.ci.failure_statuses()?;
         for (name, profile) in &self.profiles {
             validate_profile_name(name)?;
@@ -512,6 +519,12 @@ impl ProjectConfig {
         }
     }
 
+    /// Resolve the trusted reverse-proxy configuration.
+    #[must_use]
+    pub fn trusted_proxies(&self) -> crate::config::TrustedProxyConfig {
+        self.api.trusted_proxies.clone()
+    }
+
     /// Resolve the rate-limit configuration.
     #[must_use]
     pub fn rate_limit(&self) -> RateLimitConfig {
@@ -601,6 +614,7 @@ impl ProjectConfig {
                     allowed_methods,
                     allowed_headers,
                 },
+                trusted_proxies: self.api.trusted_proxies.cidrs.clone(),
             },
             ci: ResolvedCi {
                 fail_on: failure_statuses.into_iter().collect(),
@@ -648,6 +662,30 @@ mod tests {
     #[test]
     fn rejects_unknown_fields() {
         let error = ProjectConfig::parse("project:\n  nope: 1\n", ConfigFormat::Yaml).unwrap_err();
+        assert!(matches!(error, ObservatoryError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn parses_and_validates_trusted_proxies() {
+        let yaml =
+            "api:\n  trusted_proxies:\n    cidrs:\n      - 127.0.0.1/32\n      - \"::1/128\"\n";
+        let config = ProjectConfig::parse(yaml, ConfigFormat::Yaml).unwrap();
+        assert_eq!(config.trusted_proxies().cidrs.len(), 2);
+        assert_eq!(
+            config
+                .resolved(None, None)
+                .unwrap()
+                .api
+                .trusted_proxies
+                .len(),
+            2
+        );
+
+        let error = ProjectConfig::parse(
+            "api:\n  trusted_proxies:\n    cidrs:\n      - 10.0.0.0/33\n",
+            ConfigFormat::Yaml,
+        )
+        .unwrap_err();
         assert!(matches!(error, ObservatoryError::InvalidInput(_)));
     }
 
@@ -806,8 +844,7 @@ mod tests {
             "profile: public\n\
              analysis:\n  compatibility:\n    policy: strict\n\
              rpc:\n  endpoint: https://base.example.org\n\
-             profiles:\n  testnet:\n    endpoint: https://testnet.example.org\n    policy: lenient\n\
-               public:\n    policy: lenient\n",
+             profiles:\n  testnet:\n    endpoint: https://testnet.example.org\n    policy: lenient\n  public:\n    policy: lenient\n",
             ConfigFormat::Yaml,
         )
         .unwrap();

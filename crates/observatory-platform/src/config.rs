@@ -1,6 +1,7 @@
 //! Platform configuration with strict validation.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use observatory_core::{Network, ObservatoryError, Result};
@@ -33,6 +34,10 @@ pub struct PlatformConfig {
     /// the in-memory store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Reverse proxies whose forwarding headers are trusted. Empty disables
+    /// forwarded-header handling.
+    #[serde(default)]
+    pub trusted_proxies: TrustedProxyConfig,
 }
 
 fn default_true() -> bool {
@@ -47,6 +52,103 @@ impl Default for PlatformConfig {
             route_limits: BTreeMap::new(),
             cors: CorsConfig::default(),
             webhook_store_path: None,
+            trusted_proxies: TrustedProxyConfig::default(),
+        }
+    }
+}
+
+/// Trusted reverse-proxy addresses for `X-Forwarded-For` handling.
+///
+/// Empty by default, which makes the API ignore forwarding headers and use the
+/// socket peer address. Entries are IP addresses or CIDR ranges; invalid
+/// entries are rejected when configuration is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedProxyConfig {
+    /// Trusted proxy IP addresses or CIDR ranges (IPv4 or IPv6).
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+}
+
+impl TrustedProxyConfig {
+    /// Reject any entry that is not a valid IP address or CIDR range.
+    pub fn validate(&self) -> Result<()> {
+        for cidr in &self.cidrs {
+            if IpCidr::parse(cidr).is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "invalid trusted proxy CIDR `{cidr}`; expected an IP address or CIDR range"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse every configured range. Returns `None` if any entry is invalid,
+    /// so callers can fail closed instead of partially trusting the list.
+    #[must_use]
+    pub fn prefixes(&self) -> Option<Vec<IpCidr>> {
+        self.cidrs.iter().map(|cidr| IpCidr::parse(cidr)).collect()
+    }
+
+    /// Whether no trusted proxies are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cidrs.is_empty()
+    }
+}
+
+/// A parsed IPv4 or IPv6 address with a prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    /// Parse a bare IP address (treated as a single-host range) or CIDR range.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let (address, prefix) = match value.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (value, None),
+        };
+        let addr: IpAddr = address.parse().ok()?;
+        let max_prefix = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse::<u8>().ok()?,
+            None => max_prefix,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        Some(IpCidr { addr, prefix })
+    }
+
+    /// Whether `ip` falls in this range.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(network), IpAddr::V4(candidate)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.prefix))
+                };
+                (u32::from(network) & mask) == (u32::from(candidate) & mask)
+            }
+            (IpAddr::V6(network), IpAddr::V6(candidate)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.prefix))
+                };
+                (u128::from(network) & mask) == (u128::from(candidate) & mask)
+            }
+            _ => false,
         }
     }
 }
@@ -169,9 +271,11 @@ impl CorsConfig {
 impl PlatformConfig {
     /// Parse configuration from a JSON value, rejecting unknown fields.
     pub fn from_json(value: &Value) -> Result<Self> {
-        serde_json::from_value(value.clone()).map_err(|error| {
+        let config: Self = serde_json::from_value(value.clone()).map_err(|error| {
             ObservatoryError::invalid(format!("invalid platform configuration: {error}"))
-        })
+        })?;
+        config.trusted_proxies.validate()?;
+        Ok(config)
     }
 
     /// The effective limit for path.
@@ -322,6 +426,40 @@ mod tests {
             let error = crate::ProjectConfig::parse(yaml, crate::ConfigFormat::Yaml).unwrap_err();
             assert!(matches!(error, ObservatoryError::InvalidInput(_)), "{yaml}");
         }
+    }
+
+    #[test]
+    fn parses_and_validates_trusted_proxies() {
+        let config = PlatformConfig::from_json(&json!({
+            "trusted_proxies": { "cidrs": ["127.0.0.1/32", "10.0.0.0/8", "::1/128"] }
+        }))
+        .unwrap();
+        assert!(!config.trusted_proxies.is_empty());
+        let prefixes = config.trusted_proxies.prefixes().unwrap();
+        assert!(prefixes
+            .iter()
+            .any(|cidr| cidr.contains("10.1.2.3".parse().unwrap())));
+        assert!(!prefixes
+            .iter()
+            .any(|cidr| cidr.contains("192.168.1.1".parse().unwrap())));
+        assert!(prefixes
+            .iter()
+            .any(|cidr| cidr.contains("::1".parse().unwrap())));
+        assert!(!prefixes
+            .iter()
+            .any(|cidr| cidr.contains("2001:db8::1".parse().unwrap())));
+
+        for invalid in ["not-an-ip", "10.0.0.0/33", "::1/129", "10.0.0.0/-1"] {
+            let error = PlatformConfig::from_json(&json!({
+                "trusted_proxies": { "cidrs": [invalid] }
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(error, ObservatoryError::InvalidInput(_)),
+                "{invalid}"
+            );
+        }
+        assert!(PlatformConfig::default().trusted_proxies.is_empty());
     }
 
     #[test]
