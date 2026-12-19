@@ -237,7 +237,22 @@ mod tests {
                 "compat",
                 serde_json::json!({
                     "status": "compatible",
-                    "policy": {},
+                    "policy": {
+                        "rules": {
+                            "function_added": "note",
+                            "function_removed": "breaking",
+                            "function_changed": "breaking",
+                            "function_renamed": "breaking",
+                            "type_added": "note",
+                            "type_removed": "breaking",
+                            "type_renamed": "breaking",
+                            "type_changed": "breaking",
+                            "event_added": "note",
+                            "event_removed": "breaking",
+                            "event_renamed": "breaking",
+                            "event_changed": "breaking"
+                        }
+                    },
                     "reasons": [],
                     "diff": {},
                 }),

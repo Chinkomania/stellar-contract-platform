@@ -16,7 +16,45 @@
       "required": ["status", "policy", "reasons", "diff"],
       "properties": {
         "status": { "enum": ["compatible", "incompatible", "unknown"] },
-        "policy": { "type": "object" },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rules"],
+          "properties": {
+            "rules": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "function_added",
+                "function_removed",
+                "function_changed",
+                "function_renamed",
+                "type_added",
+                "type_removed",
+                "type_renamed",
+                "type_changed",
+                "event_added",
+                "event_removed",
+                "event_renamed",
+                "event_changed"
+              ],
+              "properties": {
+                "function_added": { "enum": ["breaking", "note"] },
+                "function_removed": { "enum": ["breaking", "note"] },
+                "function_changed": { "enum": ["breaking", "note"] },
+                "function_renamed": { "enum": ["breaking", "note"] },
+                "type_added": { "enum": ["breaking", "note"] },
+                "type_removed": { "enum": ["breaking", "note"] },
+                "type_renamed": { "enum": ["breaking", "note"] },
+                "type_changed": { "enum": ["breaking", "note"] },
+                "event_added": { "enum": ["breaking", "note"] },
+                "event_removed": { "enum": ["breaking", "note"] },
+                "event_renamed": { "enum": ["breaking", "note"] },
+                "event_changed": { "enum": ["breaking", "note"] }
+              }
+            }
+          }
+        },
         "reasons": { "type": "array", "items": { "type": "object" } },
         "diff": { "type": "object" }
       }

@@ -1079,9 +1079,7 @@ fn policy_file_selects_rules_and_echoes_the_resolved_policy() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\"status\": \"compatible\""))
-        .stdout(predicate::str::contains(
-            "\"function_removal_is_breaking\": false",
-        ));
+        .stdout(predicate::str::contains("\"function_removed\": \"note\""));
 
     let invalid = write_temp(b"function_removal_is_breaking: sometimes\n", ".yml");
     binary()
