@@ -21,6 +21,7 @@
 //! Requests are bounded: artifacts larger than the engine limit are rejected
 //! before encoding, and response bodies are capped. Redirects are not followed.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -41,6 +42,195 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default maximum response body size (8 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default maximum number of attempts for a retried request.
+pub const DEFAULT_MAX_RETRY_ATTEMPTS: u32 = 3;
+
+/// Default delay before the first retry.
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
+
+/// Default cap on the delay between retries.
+pub const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// Statuses retried by default: request timeout, rate limit, and server errors.
+pub const DEFAULT_RETRYABLE_STATUSES: &[u16] = &[408, 429, 500, 502, 503, 504];
+
+/// A blocking clock, injectable so retry tests never wait.
+pub trait RetryClock: Send + Sync {
+    /// Sleep for `duration`.
+    fn sleep(&self, duration: Duration);
+}
+
+/// The wall clock used for retry delays outside tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemRetryClock;
+
+impl RetryClock for SystemRetryClock {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+#[derive(Clone)]
+struct ClockHandle(Arc<dyn RetryClock>);
+
+impl std::fmt::Debug for ClockHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RetryClock")
+    }
+}
+
+/// A bounded retry policy for transient API failures.
+///
+/// Retries are opt-in: a client built without [`ClientBuilder::retry`] makes
+/// exactly one attempt per request. Delays grow exponentially from
+/// [`RetryPolicy::base_delay`] and are capped at [`RetryPolicy::max_delay`]. A
+/// numeric `Retry-After` header on a retryable response overrides the backoff
+/// delay but is also capped at `max_delay`.
+///
+/// Only idempotent requests (reads and side-effect-free analysis calls) are
+/// retried by default. Mutating calls such as key creation, job creation, and
+/// webhook changes need [`RetryPolicy::retry_non_idempotent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    max_attempts: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+    retryable_statuses: Vec<u16>,
+    retry_non_idempotent: bool,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            max_attempts: DEFAULT_MAX_RETRY_ATTEMPTS,
+            base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_delay: DEFAULT_RETRY_MAX_DELAY,
+            retryable_statuses: DEFAULT_RETRYABLE_STATUSES.to_vec(),
+            retry_non_idempotent: false,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Build a policy, rejecting zero attempts, zero base delay, or a cap
+    /// below the base delay.
+    pub fn new(
+        max_attempts: u32,
+        base_delay: Duration,
+        max_delay: Duration,
+    ) -> Result<Self, ClientError> {
+        if max_attempts == 0 {
+            return Err(ClientError::Config(
+                "retry attempts must be greater than zero".to_string(),
+            ));
+        }
+        if base_delay.is_zero() {
+            return Err(ClientError::Config(
+                "retry base delay must be greater than zero".to_string(),
+            ));
+        }
+        if max_delay < base_delay {
+            return Err(ClientError::Config(
+                "retry maximum delay must not be smaller than the base delay".to_string(),
+            ));
+        }
+        Ok(RetryPolicy {
+            max_attempts,
+            base_delay,
+            max_delay,
+            ..RetryPolicy::default()
+        })
+    }
+
+    /// Replace the retryable HTTP statuses.
+    ///
+    /// Statuses outside 400..=599 are ignored because successful statuses are
+    /// never errors. An empty list disables status retries while transport
+    /// failures remain retryable.
+    #[must_use]
+    pub fn retryable_statuses(mut self, statuses: impl IntoIterator<Item = u16>) -> Self {
+        self.retryable_statuses = statuses
+            .into_iter()
+            .filter(|status| (400..=599).contains(status))
+            .collect();
+        self.retryable_statuses.sort_unstable();
+        self.retryable_statuses.dedup();
+        self
+    }
+
+    /// Allow retrying requests with side effects.
+    #[must_use]
+    pub fn retry_non_idempotent(mut self, allow: bool) -> Self {
+        self.retry_non_idempotent = allow;
+        self
+    }
+
+    /// The maximum number of attempts, including the first.
+    #[must_use]
+    pub fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    /// The delay before the first retry.
+    #[must_use]
+    pub fn base_delay(&self) -> Duration {
+        self.base_delay
+    }
+
+    /// The delay cap.
+    #[must_use]
+    pub fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+
+    /// The retryable HTTP statuses.
+    #[must_use]
+    pub fn statuses(&self) -> &[u16] {
+        &self.retryable_statuses
+    }
+
+    /// Whether mutating requests may be retried.
+    #[must_use]
+    pub fn retries_non_idempotent(&self) -> bool {
+        self.retry_non_idempotent
+    }
+
+    /// Whether `status` is retryable under this policy.
+    #[must_use]
+    pub fn is_retryable_status(&self, status: u16) -> bool {
+        self.retryable_statuses.contains(&status)
+    }
+
+    /// The delay after failed attempt `attempt` (1-based): `base * 2^(n-1)`,
+    /// capped at [`RetryPolicy::max_delay`].
+    #[must_use]
+    pub fn delay_for(&self, attempt: u32) -> Duration {
+        let factor = 1u32 << attempt.saturating_sub(1).min(31);
+        self.base_delay.saturating_mul(factor).min(self.max_delay)
+    }
+
+    /// Whether `error` is transient under this policy.
+    #[must_use]
+    pub fn retries(&self, error: &ClientError) -> bool {
+        match error {
+            ClientError::Transport(_) => true,
+            ClientError::Api { status, .. } => self.is_retryable_status(*status),
+            _ => false,
+        }
+    }
+}
+
+struct AttemptFailure {
+    error: ClientError,
+    retry_after: Option<Duration>,
+}
+
+impl AttemptFailure {
+    fn new(error: ClientError, retry_after: Option<Duration>) -> Self {
+        AttemptFailure { error, retry_after }
+    }
+}
 
 /// A typed error returned by the client.
 #[derive(Debug, thiserror::Error)]
@@ -670,6 +860,8 @@ pub struct Client {
     api_key: Option<String>,
     agent: ureq::Agent,
     max_response_bytes: usize,
+    retry: Option<RetryPolicy>,
+    clock: ClockHandle,
 }
 
 /// Builder for [`Client`].
@@ -679,6 +871,8 @@ pub struct ClientBuilder {
     api_key: Option<String>,
     timeout: Duration,
     max_response_bytes: usize,
+    retry: Option<RetryPolicy>,
+    clock: ClockHandle,
 }
 
 impl ClientBuilder {
@@ -700,6 +894,22 @@ impl ClientBuilder {
     #[must_use]
     pub fn max_response_bytes(mut self, limit: usize) -> Self {
         self.max_response_bytes = limit;
+        self
+    }
+
+    /// Enable bounded retries with the given policy.
+    ///
+    /// Retries are disabled unless this is called.
+    #[must_use]
+    pub fn retry(mut self, policy: RetryPolicy) -> Self {
+        self.retry = Some(policy);
+        self
+    }
+
+    /// Replace the clock used for retry delays (useful in tests).
+    #[must_use]
+    pub fn retry_clock(mut self, clock: Arc<dyn RetryClock>) -> Self {
+        self.clock = ClockHandle(clock);
         self
     }
 
@@ -734,6 +944,8 @@ impl ClientBuilder {
             api_key: self.api_key,
             agent: ureq::Agent::new_with_config(config),
             max_response_bytes: self.max_response_bytes,
+            retry: self.retry,
+            clock: self.clock,
         })
     }
 }
@@ -752,6 +964,8 @@ impl Client {
             api_key: None,
             timeout: DEFAULT_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            retry: None,
+            clock: ClockHandle(Arc::new(SystemRetryClock)),
         }
     }
 
@@ -860,7 +1074,7 @@ impl Client {
     pub fn create_job(&self, request: &CreateJobRequest) -> Result<Job, ClientError> {
         let body = serde_json::to_value(request)
             .map_err(|error| ClientError::Decode(format!("cannot encode job request: {error}")))?;
-        self.send("job", "POST", "/api/v1/jobs", Some(&body))
+        self.send_mutating("job", "POST", "/api/v1/jobs", Some(&body))
     }
 
     /// List background jobs.
@@ -889,7 +1103,7 @@ impl Client {
     /// failures.
     pub fn cancel_job(&self, id: &str) -> Result<JobCancelled, ClientError> {
         let body = serde_json::json!({ "id": id });
-        self.send("job_cancelled", "POST", "/api/v1/jobs/cancel", Some(&body))
+        self.send_mutating("job_cancelled", "POST", "/api/v1/jobs/cancel", Some(&body))
     }
 
     /// Create an API key. The plaintext key is returned only in this response.
@@ -899,7 +1113,7 @@ impl Client {
     pub fn create_key(&self, request: &CreateKeyRequest) -> Result<CreatedApiKey, ClientError> {
         let body = serde_json::to_value(request)
             .map_err(|error| ClientError::Decode(format!("cannot encode key request: {error}")))?;
-        self.send("api_key", "POST", "/api/v1/keys", Some(&body))
+        self.send_mutating("api_key", "POST", "/api/v1/keys", Some(&body))
     }
 
     /// List API-key metadata.
@@ -919,7 +1133,7 @@ impl Client {
     /// Errors map to [`ClientError::Api`] for 401, 403, 404, and 429.
     pub fn revoke_key(&self, id: &str) -> Result<ApiKeyRevoked, ClientError> {
         let path = format!("/api/v1/keys/{}", encode_segment(id));
-        self.send("api_key_revoked", "DELETE", &path, None)
+        self.send_mutating("api_key_revoked", "DELETE", &path, None)
     }
 
     /// Register a webhook subscription. The signing secret is returned only in
@@ -934,7 +1148,7 @@ impl Client {
         let body = serde_json::to_value(request).map_err(|error| {
             ClientError::Decode(format!("cannot encode webhook request: {error}"))
         })?;
-        self.send("webhook", "POST", "/api/v1/webhooks", Some(&body))
+        self.send_mutating("webhook", "POST", "/api/v1/webhooks", Some(&body))
     }
 
     /// List webhook subscriptions.
@@ -970,7 +1184,7 @@ impl Client {
             ClientError::Decode(format!("cannot encode webhook update: {error}"))
         })?;
         let path = format!("/api/v1/webhooks/{}", encode_segment(id));
-        self.send("webhook", "PATCH", &path, Some(&body))
+        self.send_mutating("webhook", "PATCH", &path, Some(&body))
     }
 
     /// Delete a webhook subscription.
@@ -978,7 +1192,7 @@ impl Client {
     /// Errors map to [`ClientError::Api`] for 401, 403, 404, and 429.
     pub fn delete_webhook(&self, id: &str) -> Result<WebhookDeleted, ClientError> {
         let path = format!("/api/v1/webhooks/{}", encode_segment(id));
-        self.send("webhook_deleted", "DELETE", &path, None)
+        self.send_mutating("webhook_deleted", "DELETE", &path, None)
     }
 
     /// List redacted audit events.
@@ -1004,6 +1218,29 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<T, ClientError> {
+        self.send_with_retry(kind, method, path, body, true)
+    }
+
+    /// Send a request that mutates server state. It is only retried when the
+    /// configured policy explicitly allows non-idempotent retries.
+    fn send_mutating<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, ClientError> {
+        self.send_with_retry(kind, method, path, body, false)
+    }
+
+    fn send_with_retry<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        idempotent: bool,
+    ) -> Result<T, ClientError> {
         let url = format!("{}{path}", self.base_url);
         let encoded = match body {
             Some(value) => Some(serde_json::to_vec(value).map_err(|error| {
@@ -1011,50 +1248,97 @@ impl Client {
             })?),
             None => None,
         };
+        let policy = self
+            .retry
+            .as_ref()
+            .filter(|policy| idempotent || policy.retry_non_idempotent);
+        let max_attempts = policy.map_or(1, RetryPolicy::max_attempts);
+
+        let mut attempt = 1;
+        loop {
+            match self.attempt(kind, method, &url, encoded.as_deref()) {
+                Ok(value) => return Ok(value),
+                Err(failure) => {
+                    if let Some(policy) = policy {
+                        if attempt < max_attempts && policy.retries(&failure.error) {
+                            let delay = failure.retry_after.map_or_else(
+                                || policy.delay_for(attempt),
+                                |header| header.min(policy.max_delay),
+                            );
+                            self.clock.0.sleep(delay);
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                    return Err(failure.error);
+                }
+            }
+        }
+    }
+
+    fn attempt<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        method: &str,
+        url: &str,
+        encoded: Option<&[u8]>,
+    ) -> Result<T, AttemptFailure> {
         let response = match method {
-            "GET" => self.authorize(self.agent.get(&url)).call(),
+            "GET" => self.authorize(self.agent.get(url)).call(),
             "POST" => {
-                let body = encoded.as_deref().unwrap_or(b"null");
-                self.authorize(self.agent.post(&url))
+                let body = encoded.unwrap_or(b"null");
+                self.authorize(self.agent.post(url))
                     .header("content-type", "application/json")
                     .send(body)
             }
             "PATCH" => {
-                let body = encoded.as_deref().unwrap_or(b"null");
-                self.authorize(self.agent.patch(&url))
+                let body = encoded.unwrap_or(b"null");
+                self.authorize(self.agent.patch(url))
                     .header("content-type", "application/json")
                     .send(body)
             }
-            "DELETE" => self.authorize(self.agent.delete(&url)).call(),
+            "DELETE" => self.authorize(self.agent.delete(url)).call(),
             other => {
-                return Err(ClientError::Config(format!(
-                    "unsupported HTTP method `{other}`"
-                )))
+                return Err(AttemptFailure::new(
+                    ClientError::Config(format!("unsupported HTTP method `{other}`")),
+                    None,
+                ))
             }
         }
-        .map_err(|error| self.transport_error(&error))?;
+        .map_err(|error| AttemptFailure::new(self.transport_error(&error), None))?;
 
         let status = response.status().as_u16();
+        // Retry-After is only defined for delta-seconds here; malformed values
+        // fall back to the configured exponential backoff.
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         let mut response = response;
         let bytes = response
             .body_mut()
             .with_config()
             .limit(self.max_response_bytes as u64)
             .read_to_vec()
-            .map_err(|error| self.transport_error(&error))?;
+            .map_err(|error| AttemptFailure::new(self.transport_error(&error), None))?;
 
         if !(200..300).contains(&status) {
-            return Err(api_error(status, &bytes));
+            return Err(AttemptFailure::new(api_error(status, &bytes), retry_after));
         }
 
         let envelope: Report<T> = serde_json::from_slice(&bytes).map_err(|error| {
-            ClientError::Decode(format!("invalid `{kind}` report envelope: {error}"))
+            AttemptFailure::new(
+                ClientError::Decode(format!("invalid `{kind}` report envelope: {error}")),
+                None,
+            )
         })?;
         if envelope.kind != kind {
-            return Err(ClientError::Decode(format!(
-                "expected kind `{kind}`, got `{}`",
-                envelope.kind
-            )));
+            return Err(AttemptFailure::new(
+                ClientError::Decode(format!("expected kind `{kind}`, got `{}`", envelope.kind)),
+                None,
+            ));
         }
         Ok(envelope.data)
     }
@@ -1236,6 +1520,47 @@ mod tests {
         .unwrap();
         assert_eq!(audit.actor, None);
         assert_eq!(audit.request_id, None);
+    }
+
+    #[test]
+    fn retry_policy_validates_bounds_and_delays() {
+        assert!(matches!(
+            RetryPolicy::new(0, Duration::from_millis(1), Duration::from_millis(1)),
+            Err(ClientError::Config(_))
+        ));
+        assert!(matches!(
+            RetryPolicy::new(1, Duration::ZERO, Duration::from_millis(1)),
+            Err(ClientError::Config(_))
+        ));
+        assert!(matches!(
+            RetryPolicy::new(1, Duration::from_millis(10), Duration::from_millis(5)),
+            Err(ClientError::Config(_))
+        ));
+
+        let policy = RetryPolicy::new(4, Duration::from_millis(100), Duration::from_millis(250))
+            .unwrap()
+            .retryable_statuses([503, 429, 200, 429]);
+        assert_eq!(policy.statuses(), &[429, 503]);
+        assert_eq!(policy.delay_for(1), Duration::from_millis(100));
+        assert_eq!(policy.delay_for(2), Duration::from_millis(200));
+        assert_eq!(policy.delay_for(3), Duration::from_millis(250));
+        let only_429 = policy.clone().retryable_statuses([429, 200]);
+        assert!(!only_429.retries(&ClientError::Api {
+            status: 503,
+            code: ApiErrorCode::Internal,
+            message: "not retryable".to_string(),
+            rpc_kind: None,
+            rpc_code: None,
+        }));
+        let policy = policy.retryable_statuses([503, 429]);
+        assert!(policy.retries(&ClientError::Api {
+            status: 503,
+            code: ApiErrorCode::Internal,
+            message: "retryable".to_string(),
+            rpc_kind: None,
+            rpc_code: None,
+        }));
+        assert!(!policy.retries(&ClientError::Timeout));
     }
 
     #[test]

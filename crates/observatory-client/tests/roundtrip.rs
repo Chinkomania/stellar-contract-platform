@@ -1,13 +1,16 @@
 //! Round-trip tests against a local Observatory API instance on loopback.
 
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use observatory_api::Api;
 use observatory_client::{
     ApiErrorCode, ApiRole, Client, ClientError, CreateJobRequest, CreateKeyRequest,
-    CreateWebhookRequest, EventsRequest, Policy, UpdateWebhookRequest, WebhookEvent,
+    CreateWebhookRequest, EventsRequest, Policy, RetryClock, RetryPolicy, UpdateWebhookRequest,
+    WebhookEvent,
 };
 use observatory_platform::{PlatformConfig, RateLimitConfig, Role};
 use observatory_testutil::module_with_spec;
@@ -278,6 +281,257 @@ fn new_endpoints_map_auth_forbidden_not_found_and_rate_limit_errors() {
         }
         other => panic!("expected rate limited, got {other}"),
     }
+}
+
+#[derive(Default)]
+struct RecordingClock {
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl RetryClock for RecordingClock {
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().unwrap().push(duration);
+    }
+}
+
+fn response(status: u16, reason: &str, extra_headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn scripted_server(responses: Vec<String>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local address");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut data = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                data.extend_from_slice(&buffer[..read]);
+                let Some(header_end) = data.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&data[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if data.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (addr, requests)
+}
+
+fn health_envelope() -> String {
+    serde_json::json!({
+        "schema_version": "1.0",
+        "kind": "health",
+        "tool": "observatory",
+        "version": "0.1.0",
+        "data": { "status": "ok" }
+    })
+    .to_string()
+}
+
+fn retry_client(addr: SocketAddr, policy: RetryPolicy, clock: Arc<RecordingClock>) -> Client {
+    Client::builder(format!("http://{addr}"))
+        .timeout(Duration::from_secs(5))
+        .retry(policy)
+        .retry_clock(clock)
+        .build()
+        .expect("build client")
+}
+
+fn sleeps(clock: &RecordingClock) -> Vec<Duration> {
+    clock.sleeps.lock().unwrap().clone()
+}
+
+#[test]
+fn retries_transient_statuses_and_exhausts_to_the_final_error() {
+    let success = response(200, "OK", "", &health_envelope());
+    let unavailable = response(
+        503,
+        "Service Unavailable",
+        "",
+        "{\"code\":\"internal\",\"message\":\"busy\"}",
+    );
+    let (addr, requests) = scripted_server(vec![
+        unavailable.clone(),
+        unavailable.clone(),
+        success.clone(),
+    ]);
+    let clock = Arc::new(RecordingClock::default());
+    let policy = RetryPolicy::new(3, Duration::from_millis(100), Duration::from_secs(1)).unwrap();
+    let client = retry_client(addr, policy.clone(), Arc::clone(&clock));
+    assert_eq!(client.health().unwrap().status, "ok");
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        sleeps(&clock),
+        vec![Duration::from_millis(100), Duration::from_millis(200)]
+    );
+
+    let (addr, requests) = scripted_server(vec![
+        unavailable.clone(),
+        unavailable.clone(),
+        unavailable.clone(),
+        success,
+    ]);
+    let clock = Arc::new(RecordingClock::default());
+    let client = retry_client(addr, policy, Arc::clone(&clock));
+    match client.health().unwrap_err() {
+        ClientError::Api { status, code, .. } => {
+            assert_eq!(status, 503);
+            assert_eq!(code, ApiErrorCode::Internal);
+        }
+        other => panic!("expected a typed 503 error, got {other}"),
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(sleeps(&clock).len(), 2);
+}
+
+#[test]
+fn retries_429_with_bounded_retry_after() {
+    let rate_limited = response(
+        429,
+        "Too Many Requests",
+        "Retry-After: 60\r\n",
+        "{\"code\":\"rate_limited\",\"message\":\"slow down\"}",
+    );
+    let (addr, requests) = scripted_server(vec![
+        rate_limited,
+        response(200, "OK", "", &health_envelope()),
+    ]);
+    let clock = Arc::new(RecordingClock::default());
+    let policy = RetryPolicy::new(2, Duration::from_millis(100), Duration::from_secs(1)).unwrap();
+    let client = retry_client(addr, policy, Arc::clone(&clock));
+    assert_eq!(client.health().unwrap().status, "ok");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(sleeps(&clock), vec![Duration::from_secs(1)]);
+}
+
+#[test]
+fn does_not_retry_non_retryable_or_mutating_requests_without_opt_in() {
+    let (addr, requests) = scripted_server(vec![
+        response(
+            401,
+            "Unauthorized",
+            "",
+            "{\"code\":\"unauthorized\",\"message\":\"key required\"}",
+        ),
+        response(200, "OK", "", &health_envelope()),
+    ]);
+    let clock = Arc::new(RecordingClock::default());
+    let policy = RetryPolicy::new(3, Duration::from_millis(100), Duration::from_secs(1)).unwrap();
+    let client = retry_client(addr, policy.clone(), Arc::clone(&clock));
+    assert!(matches!(
+        client.health(),
+        Err(ClientError::Api { status: 401, .. })
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(sleeps(&clock).is_empty());
+
+    let (addr, requests) = scripted_server(vec![
+        response(
+            503,
+            "Service Unavailable",
+            "",
+            "{\"code\":\"internal\",\"message\":\"busy\"}",
+        ),
+        response(201, "Created", "", "{}"),
+    ]);
+    let clock = Arc::new(RecordingClock::default());
+    let client = retry_client(addr, policy.clone(), Arc::clone(&clock));
+    let error = client
+        .create_key(&CreateKeyRequest::new(ApiRole::Viewer, "no-retry"))
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Api { status: 503, .. }),
+        "got {error:?}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(sleeps(&clock).is_empty());
+
+    let created = serde_json::json!({
+        "schema_version": "1.0",
+        "kind": "api_key",
+        "tool": "observatory",
+        "version": "0.1.0",
+        "data": {
+            "id": "key-1",
+            "role": "viewer",
+            "label": "retry-opt-in",
+            "plaintext": "sco_test_secret",
+            "note": "shown once"
+        }
+    })
+    .to_string();
+    let (addr, requests) = scripted_server(vec![
+        response(
+            503,
+            "Service Unavailable",
+            "",
+            "{\"code\":\"internal\",\"message\":\"busy\"}",
+        ),
+        response(201, "Created", "", &created),
+    ]);
+    let clock = Arc::new(RecordingClock::default());
+    let client = retry_client(addr, policy.retry_non_idempotent(true), Arc::clone(&clock));
+    let key = client
+        .create_key(&CreateKeyRequest::new(ApiRole::Viewer, "retry-opt-in"))
+        .unwrap();
+    assert_eq!(key.plaintext, "sco_test_secret");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(sleeps(&clock), vec![Duration::from_millis(100)]);
+}
+
+#[test]
+fn retries_connection_failures_with_injected_clock() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local address");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let clock = Arc::new(RecordingClock::default());
+    let policy = RetryPolicy::new(3, Duration::from_millis(100), Duration::from_secs(1)).unwrap();
+    let client = retry_client(addr, policy, Arc::clone(&clock));
+    assert!(matches!(client.health(), Err(ClientError::Transport(_))));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        sleeps(&clock),
+        vec![Duration::from_millis(100), Duration::from_millis(200)]
+    );
 }
 
 #[test]
