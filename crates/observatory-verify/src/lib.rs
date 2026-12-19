@@ -976,6 +976,19 @@ pub fn verify_interface<T: Transport>(
     verify_interface_with_source(local_wasm, artifact, client)
 }
 
+/// Like [`verify_interface`], also returning the canonical deployed interface
+/// that was used for the comparison when the deployed code was fetched and
+/// carried a contract specification.
+pub fn verify_interface_with_deployed_code<T: Transport>(
+    local_wasm: &[u8],
+    client: &RpcClient<T>,
+    contract_id: &str,
+    network: &str,
+) -> Result<(InterfaceVerification, Option<ContractInterface>)> {
+    let artifact = verify_local_vs_deployed(local_wasm, client, contract_id, network)?;
+    verify_interface_with_source_and_deployed(local_wasm, artifact, client)
+}
+
 /// Compare interfaces using an injected deployed-code source.
 ///
 /// The artifact identity comes from `artifact`; the deployed interface is loaded
@@ -985,6 +998,16 @@ pub fn verify_interface_with_source<S: DeployedCodeSource>(
     artifact: VerificationResult,
     source: &S,
 ) -> Result<InterfaceVerification> {
+    Ok(verify_interface_with_source_and_deployed(local_wasm, artifact, source)?.0)
+}
+
+/// Compare interfaces using an injected source and return the canonical
+/// deployed interface used for the comparison, when one was available.
+pub fn verify_interface_with_source_and_deployed<S: DeployedCodeSource>(
+    local_wasm: &[u8],
+    artifact: VerificationResult,
+    source: &S,
+) -> Result<(InterfaceVerification, Option<ContractInterface>)> {
     let local_interface = ContractInterface::from_wasm(local_wasm).ok();
     let deployed_interface = match &artifact.deployed_wasm_hash {
         Some(hash) => source
@@ -1029,16 +1052,19 @@ pub fn verify_interface_with_source<S: DeployedCodeSource>(
         _ => (None, None),
     };
 
-    Ok(InterfaceVerification {
-        artifact,
-        interface_match,
-        local_interface_sha256: local_fingerprint,
-        deployed_interface_sha256: deployed_fingerprint,
-        diff: interface_diff,
-        compatibility,
-        source_verification: "not_performed".to_string(),
-        detail,
-    })
+    Ok((
+        InterfaceVerification {
+            artifact,
+            interface_match,
+            local_interface_sha256: local_fingerprint,
+            deployed_interface_sha256: deployed_fingerprint,
+            diff: interface_diff,
+            compatibility,
+            source_verification: "not_performed".to_string(),
+            detail,
+        },
+        deployed_interface,
+    ))
 }
 
 fn parse_stream<T: ReadXdr>(bytes: &[u8]) -> Result<Vec<T>> {

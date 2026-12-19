@@ -114,6 +114,10 @@ prints tab-separated columns; `--quiet` omits the heading and summary line.
 registry used by `inspect --security`, configuration validation, and
 suppressions. See [security.md](security.md#rules).
 
+`verify interface` also accepts `--dump-interface <FILE>` (with optional
+`--force` to replace an existing file) to save the fetched deployed canonical
+interface JSON; see [verification.md](verification.md#dumping-the-deployed-interface).
+
 ### `verify metadata <FILE>` and `verify compare <LEFT> <RIGHT>`
 
 Parse and compare build metadata JSON documents. `verify compare` reports the

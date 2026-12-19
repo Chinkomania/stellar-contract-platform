@@ -71,6 +71,24 @@ stellar-contract-platform verify interface contract.wasm \
   --contract C... --rpc-fixture rpc.json --network testnet --json
 ```
 
+### Dumping the deployed interface
+
+`verify interface --dump-interface <FILE>` saves the canonical deployed
+interface JSON that was fetched and used for the comparison, so a failed or
+inconclusive check can be inspected offline. The file validates against
+`docs/schemas/interface.schema.json` and matches the deployed interface used to
+compute `deployed_interface_sha256`.
+
+The file is written to a temporary sibling and published atomically; on Unix the
+temporary file is created with owner-only (`0600`) permissions. Existing files
+are never overwritten unless `--force` is also supplied. The flag is rejected
+unless `--dump-interface` is present.
+
+Writing happens after the verification report is emitted. A dump failure
+(missing/unparsable deployed interface, existing file without `--force`, or an
+I/O error) is reported on standard error, and the verification verdict and exit
+code are unchanged. When the flag is absent, output is identical to before.
+
 ## Build metadata
 
 `verify metadata <file>` parses a build metadata JSON document and prints its

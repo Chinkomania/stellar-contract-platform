@@ -260,6 +260,12 @@ enum VerifyCommand {
         /// Network label (defaults to the project config, then `testnet`).
         #[arg(long)]
         network: Option<String>,
+        /// Save the fetched deployed canonical interface JSON to FILE.
+        #[arg(long, value_name = "FILE")]
+        dump_interface: Option<PathBuf>,
+        /// Overwrite FILE when `--dump-interface` is set.
+        #[arg(long, requires = "dump_interface")]
+        force: bool,
     },
     /// Parse and print a build metadata JSON document.
     Metadata {
@@ -894,15 +900,32 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             contract,
             rpc_fixture,
             network,
+            dump_interface,
+            force,
         }) => {
             let failures = verification_failure_policy(&project)?;
             let bytes = observatory_wasm::load_file(wasm)?;
             let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
-            let result = observatory_verify::verify_interface(&bytes, &client, contract, &network)?;
+            let (result, deployed_interface) =
+                observatory_verify::verify_interface_with_deployed_code(
+                    &bytes, &client, contract, &network,
+                )?;
             emit(format, cli.compact, "verify.interface", &result, || {
                 print_interface_verification(&result);
             })?;
+            if let Some(path) = dump_interface {
+                let dump = match &deployed_interface {
+                    Some(interface) => write_dumped_interface(path, interface, *force),
+                    None => Err(ObservatoryError::invalid(format!(
+                        "deployed interface is unavailable; cannot dump to `{}`",
+                        path.display()
+                    ))),
+                };
+                if let Err(error) = dump {
+                    emit_dump_error(format, &error);
+                }
+            }
             let status = match result.interface_match {
                 Some(true) => VerificationStatus::Match,
                 Some(false) => VerificationStatus::Mismatch,
@@ -1350,6 +1373,94 @@ fn emit_error(format: OutputFormat, error: &ObservatoryError) {
             );
         }
         OutputFormat::Human | OutputFormat::Sarif => eprintln!("error: {error}"),
+    }
+}
+
+/// Report a non-fatal failure on stderr without disturbing the JSON report on
+/// stdout or the command's exit code.
+fn emit_dump_error(format: OutputFormat, error: &ObservatoryError) {
+    match format {
+        OutputFormat::Json => {
+            eprintln!(
+                "{}",
+                ErrorReport::from_error(error).to_json().unwrap_or_default()
+            );
+        }
+        OutputFormat::Human | OutputFormat::Sarif => eprintln!("error: {error}"),
+    }
+}
+
+/// Atomically write the deployed canonical interface JSON to `path`, refusing
+/// to replace an existing file unless `force` is set.
+fn write_dumped_interface(path: &Path, interface: &ContractInterface, force: bool) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    let bytes = interface.canonical_json()?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ObservatoryError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot create dump directory `{}`: {error}",
+                    parent.display()
+                ),
+            ))
+        })?;
+    }
+    let file_name = path.file_name().map_or_else(
+        || "interface".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temporary = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.flush()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot write interface dump `{}`: {error}", path.display()),
+        )));
+    }
+    let publish = if force {
+        std::fs::rename(&temporary, path)
+    } else {
+        std::fs::hard_link(&temporary, path).and_then(|()| std::fs::remove_file(&temporary))
+    };
+    match publish {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            if !force && path.exists() {
+                Err(ObservatoryError::invalid(format!(
+                    "refusing to overwrite existing file `{}`; pass --force to replace it",
+                    path.display()
+                )))
+            } else {
+                Err(ObservatoryError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!("cannot write interface dump `{}`: {error}", path.display()),
+                )))
+            }
+        }
     }
 }
 

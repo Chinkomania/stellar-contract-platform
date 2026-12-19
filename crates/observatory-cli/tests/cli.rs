@@ -799,6 +799,116 @@ fn verify_interface_reports_a_match_against_a_fixture() {
 }
 
 #[test]
+fn verify_interface_dump_interface_writes_and_protects_the_file() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let fixture = deployment_fixture([7u8; 32], &wasm);
+    let wasm_file = write_temp(&wasm, ".wasm");
+    let fixture_file = write_temp(fixture.as_bytes(), ".json");
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("deployed-interface.json");
+    let base_args = [
+        "verify",
+        "interface",
+        wasm_file.path().to_str().unwrap(),
+        "--contract",
+        &contract_id,
+        "--rpc-fixture",
+        fixture_file.path().to_str().unwrap(),
+    ];
+
+    binary()
+        .args(base_args)
+        .arg("--dump-interface")
+        .arg(&output)
+        .arg("--json")
+        .assert()
+        .success();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    let interface = observatory_interface::ContractInterface::from_wasm(&wasm).unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_slice(&interface.canonical_json().unwrap()).unwrap();
+    assert_eq!(saved, expected);
+
+    std::fs::write(&output, "keep me").unwrap();
+    binary()
+        .args(base_args)
+        .arg("--dump-interface")
+        .arg(&output)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("interface: identical"))
+        .stderr(predicate::str::contains(
+            "refusing to overwrite existing file",
+        ));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "keep me");
+
+    binary()
+        .args(base_args)
+        .arg("--dump-interface")
+        .arg(&output)
+        .arg("--force")
+        .assert()
+        .success();
+    let replaced = std::fs::read_to_string(&output).unwrap();
+    assert_ne!(replaced, "keep me");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replaced).unwrap(),
+        expected
+    );
+
+    // A dump failure is reported but does not change the verification exit code.
+    let blocker = directory.path().join("not-a-directory");
+    std::fs::write(&blocker, "file").unwrap();
+    let blocked = blocker.join("nested.json");
+    let mismatch_fixture = deployment_fixture(
+        [7u8; 32],
+        &module_with_spec(&[spec_function("goodbye", &[], None)]),
+    );
+    let mismatch_file = write_temp(mismatch_fixture.as_bytes(), ".json");
+    binary()
+        .args([
+            "verify",
+            "interface",
+            wasm_file.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            mismatch_file.path().to_str().unwrap(),
+            "--dump-interface",
+            blocked.to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("\"interface_match\": false"))
+        .stderr(predicate::str::contains("cannot create dump directory"));
+
+    // Without a fetched deployed interface there is nothing to dump; the
+    // inconclusive verdict and exit code are unchanged.
+    let empty_fixture = write_temp(EMPTY_LEDGER_ENTRIES_FIXTURE.as_bytes(), ".json");
+    binary()
+        .args([
+            "verify",
+            "interface",
+            wasm_file.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            empty_fixture.path().to_str().unwrap(),
+            "--dump-interface",
+            output.to_str().unwrap(),
+        ])
+        .assert()
+        .code(8)
+        .stdout(predicate::str::contains("interface: unknown"))
+        .stderr(predicate::str::contains(
+            "deployed interface is unavailable",
+        ));
+}
+
+#[test]
 fn deployment_compare_reports_identical_local_artifacts_as_matched() {
     let wasm = module_with_spec(&[spec_function("hello", &[], None)]);
     let left = write_temp(&wasm, ".wasm");
