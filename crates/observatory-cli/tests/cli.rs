@@ -1324,6 +1324,27 @@ fn config_show_reports_defaults_without_a_config_file() {
 }
 
 #[test]
+fn api_serve_rejects_unknown_route_limit_keys() {
+    let file = write_temp(
+        b"api:\n  route_limits:\n    /api/v1/contracts/inspct:\n      limit: 1\n      window_secs: 60\n",
+        ".yml",
+    );
+    binary()
+        .args([
+            "api",
+            "serve",
+            "--config",
+            file.path().to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("/api/v1/contracts/inspct"))
+        .stderr(predicate::str::contains("valid routes"));
+}
+
+#[test]
 fn config_show_reports_missing_explicit_file_consistently() {
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("missing.yml");

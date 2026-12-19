@@ -106,7 +106,7 @@ window_secs = 60
 | `analysis.compatibility.policy` | Default policy for `compat` when `--policy` is omitted. |
 | `api.require_auth` | Default authentication requirement for `api serve`. |
 | `api.rate_limit` | Default rate limit for `api serve`. |
-| `api.route_limits` | Per-route rate-limit overrides, keyed by exact request path. Unlisted routes use `api.rate_limit`. |
+| `api.route_limits` | Per-route rate-limit overrides, keyed by API route pattern. Keys may be written as `/api/v1/contracts/inspect`, `/contracts/inspect`, or `contracts/inspect`, with an optional trailing slash; `{id}` placeholders match one path segment. Unlisted routes use `api.rate_limit`. |
 | `api.cors` | Cross-origin allow-list for `api serve`; empty denies all origins. |
 | `audit.enabled` | Rule allow-list for `inspect --security`; defaults to every non-experimental rule. |
 | `audit.severity` | Per-rule `WARN`/`ERROR` overrides for `inspect --security`. |
@@ -140,6 +140,12 @@ Everything is validated while the file is parsed, before any command runs.
 - An unknown `audit.enabled` or `audit.severity` rule id is an error.
 - A `ci.fail_on` status other than `MISMATCH`, `INSUFFICIENT_DATA`, or `ERROR`
   is an error; `MATCH` is rejected.
+- An `api.route_limits` key that does not match a known API route is an error
+  naming every unknown key and listing the valid routes. Accepted key forms are
+  `/api/v1/<route>`, `/<route>`, and `<route>`; the `/api/v1` prefix and leading
+  or trailing slashes are optional, and configured forms are normalized before
+  matching requests. Configurations that already use canonical
+  `/api/v1/...` route keys load unchanged.
 - An unsupported file extension is an unsupported-feature error (exit code `5`).
 
 `analysis.compatibility.policy` accepts only the `strict` and `lenient` presets.
