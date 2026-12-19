@@ -62,6 +62,8 @@ pub fn document() -> Value {
                     "properties": {
                         "schema_version": { "type": "string" },
                         "kind": { "type": "string", "enum": ["error"] },
+                        "tool": { "type": "string" },
+                        "version": { "type": "string" },
                         "code": { "type": "string" },
                         "message": { "type": "string" }
                     }

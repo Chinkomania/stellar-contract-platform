@@ -23,12 +23,21 @@ pub struct Report<T> {
 }
 
 /// Wrap a payload in a versioned envelope.
+///
+/// Uses the compile-time package version of `observatory-output`. Callers that
+/// need deterministic output independent of the build version can use
+/// [`report_with_version`].
 pub fn report<T>(kind: &str, data: T) -> Report<T> {
+    report_with_version(kind, env!("CARGO_PKG_VERSION"), data)
+}
+
+/// Wrap a payload in a versioned envelope with an explicit producer version.
+pub fn report_with_version<T>(kind: &str, version: &str, data: T) -> Report<T> {
     Report {
         schema_version: SCHEMA_VERSION.to_string(),
         kind: kind.to_string(),
         tool: TOOL_NAME.to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: version.to_string(),
         data,
     }
 }
@@ -52,6 +61,10 @@ pub struct ErrorReport {
     pub schema_version: String,
     /// Always `error`.
     pub kind: String,
+    /// Producing tool.
+    pub tool: String,
+    /// Producing tool version.
+    pub version: String,
     /// Stable error code.
     pub code: String,
     /// Human-readable message.
@@ -66,12 +79,22 @@ pub struct ErrorReport {
 
 impl ErrorReport {
     /// Build an error report from a typed error.
+    ///
+    /// Uses the compile-time package version of `observatory-output`.
     #[must_use]
     pub fn from_error(error: &ObservatoryError) -> Self {
+        Self::from_error_with_version(error, env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Build an error report from a typed error with an explicit producer version.
+    #[must_use]
+    pub fn from_error_with_version(error: &ObservatoryError, version: &str) -> Self {
         let rpc = error.rpc_error();
         ErrorReport {
             schema_version: SCHEMA_VERSION.to_string(),
             kind: "error".to_string(),
+            tool: TOOL_NAME.to_string(),
+            version: version.to_string(),
             code: error.code().as_str().to_string(),
             message: error.to_string(),
             rpc_kind: rpc.map(|rpc| rpc.kind().as_str().to_string()),
@@ -102,7 +125,7 @@ mod tests {
     use super::*;
     use serde::Serialize;
 
-    #[derive(Serialize)]
+    #[derive(Debug, PartialEq, Serialize)]
     struct Payload {
         answer: u32,
     }
@@ -154,6 +177,81 @@ mod tests {
         let a = report("x", Payload { answer: 1 }).to_json().unwrap();
         let b = report("x", Payload { answer: 1 }).to_json().unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn report_carries_producer_metadata() {
+        let report = report("inspect", Payload { answer: 42 });
+        assert_eq!(report.tool, TOOL_NAME);
+        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+        let json = report.to_json().unwrap();
+        assert!(json.contains("\"tool\":\"stellar-contract-platform\""));
+        assert!(json.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
+    }
+
+    #[test]
+    fn report_with_version_controls_producer_metadata() {
+        let a = report_with_version("inspect", "9.9.9", Payload { answer: 42 });
+        let b = report_with_version("inspect", "9.9.9", Payload { answer: 42 });
+        assert_eq!(a, b);
+        assert_eq!(a.version, "9.9.9");
+        let json = a.to_json().unwrap();
+        assert!(json.contains("\"schema_version\":\"1.0\""));
+        assert!(json.contains("\"kind\":\"inspect\""));
+        assert!(json.contains("\"tool\":\"stellar-contract-platform\""));
+        assert!(json.contains("\"version\":\"9.9.9\""));
+        assert!(json.contains("\"data\":{\"answer\":42}"));
+    }
+
+    #[test]
+    fn parsers_ignoring_unknown_fields_keep_reading_data() {
+        #[derive(serde::Deserialize)]
+        struct MinimalReport {
+            schema_version: String,
+            kind: String,
+            data: serde_json::Value,
+        }
+        let json = report("inspect", Payload { answer: 42 }).to_json().unwrap();
+        let parsed: MinimalReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+        assert_eq!(parsed.kind, "inspect");
+        assert_eq!(parsed.data, serde_json::json!({ "answer": 42 }));
+
+        let error_json = ErrorReport::from_error(&ObservatoryError::wasm("bad"))
+            .to_json()
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_str(&error_json).unwrap();
+        assert_eq!(error["schema_version"], SCHEMA_VERSION);
+        assert_eq!(error["kind"], "error");
+        assert_eq!(error["tool"], TOOL_NAME);
+        assert_eq!(error["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(error["code"], "wasm");
+        assert_eq!(error["message"], "wasm error: bad");
+    }
+
+    #[test]
+    fn error_report_with_version_and_schema_validation() {
+        let report = ErrorReport::from_error_with_version(&ObservatoryError::wasm("bad"), "9.9.9");
+        assert_eq!(report.tool, TOOL_NAME);
+        assert_eq!(report.version, "9.9.9");
+        let instance = serde_json::to_value(&report).unwrap();
+        let validator = jsonschema::validator_for(&schema("error")).unwrap();
+        assert!(
+            validator.is_valid(&instance),
+            "error report failed schema validation: {instance}"
+        );
+
+        let events = report_with_version(
+            "events",
+            "9.9.9",
+            serde_json::json!({ "total": 1, "returned": 1, "events": [] }),
+        );
+        let instance = serde_json::to_value(events).unwrap();
+        let validator = jsonschema::validator_for(&schema("events")).unwrap();
+        assert!(
+            validator.is_valid(&instance),
+            "events report failed schema validation: {instance}"
+        );
     }
 
     const SCHEMA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/schemas");

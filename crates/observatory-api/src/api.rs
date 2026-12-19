@@ -1153,6 +1153,8 @@ fn error_response(error: &ApiError) -> Response {
     let body = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "kind": "error",
+        "tool": TOOL_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
         "code": error.code,
         "message": error.message,
     });

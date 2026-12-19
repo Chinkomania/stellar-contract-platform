@@ -49,6 +49,33 @@ fn inspect_reports_contract_spec() {
 }
 
 #[test]
+fn json_reports_include_producer_metadata_without_changing_data() {
+    let output = binary()
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    assert!(output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["schema_version"], "1.0");
+    assert_eq!(document["kind"], "doctor");
+    assert_eq!(document["tool"], "stellar-contract-platform");
+    assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(document["data"]["tool"], "stellar-contract-platform");
+
+    let error = binary()
+        .args(["inspect", "definitely-missing.wasm", "--json"])
+        .output()
+        .expect("run missing inspect");
+    assert_eq!(error.status.code(), Some(3));
+    let document: serde_json::Value = serde_json::from_slice(&error.stdout).unwrap();
+    assert_eq!(document["schema_version"], "1.0");
+    assert_eq!(document["kind"], "error");
+    assert_eq!(document["tool"], "stellar-contract-platform");
+    assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(document["code"], "io");
+}
+
+#[test]
 fn inspect_dumps_a_custom_section_and_reports_absence() {
     let module = observatory_testutil::module_with_custom_section("hello", &[9, 8, 7]);
     let file = write_temp(&module, ".wasm");

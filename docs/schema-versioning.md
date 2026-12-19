@@ -8,8 +8,9 @@ document has its own version constant and rules in
 ## Version fields
 
 Every report envelope carries `schema_version`, `kind`, `tool`, and `version`.
-Error reports carry `schema_version`, `kind`, `code`, and `message` (plus
-optional RPC fields). Each value has a separate job:
+Error reports carry `schema_version`, `kind`, `code`, and `message`, plus
+optional `tool` and `version` producer metadata and optional RPC fields. Each
+value has a separate job:
 
 - `schema_version` identifies the report envelope and payload schema. It comes
   from `observatory_core::SCHEMA_VERSION` and is currently `1.0`. Schema

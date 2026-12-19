@@ -211,7 +211,15 @@ Every `--json` report has the shape:
 }
 ```
 
-Errors serialize as `{ "schema_version", "kind": "error", "code", "message" }`.
+Every report carries producer metadata: `schema_version` (envelope contract),
+`kind` (report shape), `tool` (producing tool name), and `version` (producing
+package version). The library exposes `report_with_version` /
+`ErrorReport::from_error_with_version` so callers and tests can inject a
+controlled version.
+
+Errors serialize as `{ "schema_version", "kind", "tool", "version", "code", "message" }`.
+Older error reports without `tool`/`version` remain valid against the schema,
+and parsers that ignore unknown fields keep working.
 
 ## Batch verification
 
