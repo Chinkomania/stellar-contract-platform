@@ -138,9 +138,16 @@ deterministic analysis helper, not a security audit or certification.
 | `repository` | `Tech-Cred/stellar-contract-platform` | Repository to install the CLI from. |
 | `ref` | `main` | Git ref, tag, or commit to install. |
 | `path` | empty | Local `observatory-cli` crate path; skips the git install. |
+| `policy-file` | empty | Compatibility policy document inside the workspace (`compat` only); forwarded as `--policy-file`. |
+| `failure-threshold` | empty | Compatibility failure threshold `strict` or `lenient` (`compat` only); forwarded as `--policy`. Empty keeps the project/config default. |
 
 Outputs: `exit-code` (the CLI exit code) and `report` (the written path). A Rust
 toolchain is required; add `dtolnay/rust-toolchain` before the action.
+`policy-file` must exist and resolve inside the workspace before the CLI runs;
+`policy-file` and `failure-threshold` cannot be combined because the policy
+document defines the rules. Supplying a lenient policy document or
+`failure-threshold: lenient` makes the demo's breaking change report
+`compatible` and exit `0`, while the default strict behavior exits `6`.
 
 When `GITHUB_STEP_SUMMARY` is set (inside GitHub Actions), the action appends a
 bounded Markdown section to the job summary with the command result, exit code,
@@ -174,6 +181,22 @@ jobs:
           baseline: baseline.wasm
           wasm: contract.wasm
           report: observatory-compat.json
+      - name: Compare with a repository compatibility policy
+        uses: Tech-Cred/stellar-contract-platform/.github/actions/observatory@main
+        with:
+          command: compat
+          baseline: baseline.wasm
+          wasm: contract.wasm
+          policy-file: .github/observatory-policy.yml
+          report: observatory-compat-policy.json
+      - name: Compare with a lenient failure threshold
+        uses: Tech-Cred/stellar-contract-platform/.github/actions/observatory@main
+        with:
+          command: compat
+          baseline: baseline.wasm
+          wasm: contract.wasm
+          failure-threshold: lenient
+          report: observatory-compat-lenient.json
 ```
 
 `compat` exits `6` for an incompatible change, so the step fails the job. Use
@@ -181,7 +204,8 @@ jobs:
 `steps.<id>.outputs.exit-code` to gate explicitly.
 
 The repository workflow `.github/workflows/observatory-action.yml` exercises all
-three commands against the demo fixtures.
+three commands against the demo fixtures, including policy-file and
+failure-threshold compat runs and missing-policy validation.
 
 ## Dependency deny policy
 

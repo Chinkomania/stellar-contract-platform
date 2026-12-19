@@ -93,7 +93,10 @@ non-breaking, or informational. Always exits `0`.
 
 Assess compatibility under a documented policy. Exits `6` when incompatible.
 `--policy-file` loads explicit rules from a `.yml`, `.yaml`, `.toml`, or `.json`
-document; see [compatibility.md](compatibility.md).
+document; see [compatibility.md](compatibility.md). The GitHub Action exposes
+`policy-file` (forwarded as `--policy-file`) and `failure-threshold`
+(`strict` or `lenient`, forwarded as `--policy`) for this command; see
+[ci.md](ci.md#github-action).
 
 ### `fingerprint <WASM>`
 
