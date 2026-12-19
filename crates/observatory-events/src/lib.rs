@@ -309,9 +309,9 @@ fn record_from_contract_event(event: &ContractEvent) -> Result<EventRecord> {
     let raw_topics = body
         .topics
         .iter()
-        .map(encode_scval)
+        .map(|topic| encode_bounded_scval(topic, "contract event topic"))
         .collect::<Result<Vec<_>>>()?;
-    let raw_data = encode_scval(&body.data)?;
+    let raw_data = encode_bounded_scval(&body.data, "contract event data")?;
     record_from_parts(
         event
             .contract_id
@@ -469,6 +469,18 @@ fn encode_scval(value: &ScVal) -> Result<String> {
     value
         .to_xdr_base64(Limits::none())
         .map_err(|error| ObservatoryError::internal(format!("failed to encode ScVal XDR: {error}")))
+}
+
+fn encode_bounded_scval(value: &ScVal, description: &str) -> Result<String> {
+    let encoded = encode_scval(value)?;
+    if encoded.len() > MAX_EVENT_XDR_BYTES {
+        return Err(ObservatoryError::invalid(format!(
+            "{description} is {} bytes, exceeding the {} byte limit",
+            encoded.len(),
+            MAX_EVENT_XDR_BYTES
+        )));
+    }
+    Ok(encoded)
 }
 
 fn render_scval(value: &ScVal) -> Result<String> {
@@ -838,6 +850,73 @@ mod tests {
         let error = decode_bounded_scval(&oversized, "event data").unwrap_err();
         assert_eq!(error.code(), observatory_core::ErrorCode::InvalidInput);
         assert!(error.to_string().contains("exceeding"));
+
+        let at_limit = "A".repeat(MAX_EVENT_XDR_BYTES);
+        let error = decode_bounded_scval(&at_limit, "event data").unwrap_err();
+        assert_eq!(
+            error.code(),
+            observatory_core::ErrorCode::Decode,
+            "the size check is inclusive at the limit"
+        );
+
+        let below_limit = "A".repeat(MAX_EVENT_XDR_BYTES - 1);
+        let error = decode_bounded_scval(&below_limit, "event data").unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::Decode);
+    }
+
+    #[test]
+    fn fuzz_seed_corpus_parses_and_filters() {
+        for encoded in [
+            include_str!("../../../fuzz/corpus/event_parse/contract_event.b64"),
+            include_str!("../../../fuzz/corpus/event_parse/diagnostic_event.b64"),
+        ] {
+            let record = parse_contract_event_xdr(encoded).unwrap();
+            let records = [record];
+            let kept = filter(
+                &records,
+                &EventFilter {
+                    contract: Some(
+                        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".into(),
+                    ),
+                    topic: Some("transfer".into()),
+                    event_type: Some("contract".into()),
+                    limit: Some(10),
+                },
+            );
+            assert!(kept.len() <= 1);
+        }
+        assert!(parse_contract_event_xdr("not base64!!!").is_err());
+    }
+
+    #[test]
+    fn raw_contract_event_scval_limit_is_enforced() {
+        fn event_xdr(bytes: Vec<u8>) -> String {
+            let event = ContractEvent {
+                ext: ExtensionPoint::V0,
+                contract_id: None,
+                type_: ContractEventType::Contract,
+                body: ContractEventBody::V0(ContractEventV0 {
+                    topics: Vec::new().try_into().unwrap(),
+                    data: ScVal::Bytes(bytes.try_into().unwrap()),
+                }),
+            };
+            event.to_xdr_base64(Limits::none()).unwrap()
+        }
+
+        // Find the smallest ScVal::Bytes payload whose base64 XDR crosses the limit.
+        let mut payload_len = MAX_EVENT_XDR_BYTES * 3 / 4 - 8;
+        loop {
+            let encoded = event_xdr(vec![0u8; payload_len]);
+            let record = parse_contract_event_xdr(&encoded);
+            if let Err(error) = record {
+                assert_eq!(error.code(), observatory_core::ErrorCode::InvalidInput);
+                assert!(error.to_string().contains("exceeding"));
+                let below = event_xdr(vec![0u8; payload_len - 1]);
+                assert!(parse_contract_event_xdr(&below).is_ok());
+                break;
+            }
+            payload_len += 1;
+        }
     }
 
     #[test]
