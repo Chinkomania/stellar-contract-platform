@@ -144,6 +144,9 @@ pub struct ApiSection {
     /// Reverse proxies whose forwarding headers are trusted.
     #[serde(default)]
     pub trusted_proxies: crate::config::TrustedProxyConfig,
+    /// Defensive response headers sent on every API response.
+    #[serde(default)]
+    pub security_headers: crate::config::SecurityHeadersConfig,
 }
 
 fn default_true() -> bool {
@@ -159,6 +162,7 @@ impl Default for ApiSection {
             cors: CorsSection::default(),
             webhook_store_path: None,
             trusted_proxies: crate::config::TrustedProxyConfig::default(),
+            security_headers: crate::config::SecurityHeadersConfig::default(),
         }
     }
 }
@@ -317,6 +321,8 @@ pub struct ResolvedApi {
     pub cors: ResolvedCors,
     /// Trusted reverse-proxy CIDR ranges.
     pub trusted_proxies: Vec<String>,
+    /// Effective defensive response header configuration.
+    pub security_headers: crate::config::SecurityHeadersConfig,
 }
 
 /// CI settings in the resolved configuration view.
@@ -404,6 +410,7 @@ impl ProjectConfig {
         self.rpc_timeouts()?;
         self.rpc_max_response_bytes()?;
         self.trusted_proxies().validate()?;
+        self.security_headers().validate()?;
         self.ci.failure_statuses()?;
         for (name, profile) in &self.profiles {
             validate_profile_name(name)?;
@@ -525,6 +532,12 @@ impl ProjectConfig {
         self.api.trusted_proxies.clone()
     }
 
+    /// Resolve the response security-header configuration.
+    #[must_use]
+    pub fn security_headers(&self) -> crate::config::SecurityHeadersConfig {
+        self.api.security_headers.clone()
+    }
+
     /// Resolve the rate-limit configuration.
     #[must_use]
     pub fn rate_limit(&self) -> RateLimitConfig {
@@ -615,6 +628,7 @@ impl ProjectConfig {
                     allowed_headers,
                 },
                 trusted_proxies: self.api.trusted_proxies.cidrs.clone(),
+                security_headers: self.api.security_headers.clone(),
             },
             ci: ResolvedCi {
                 fail_on: failure_statuses.into_iter().collect(),
@@ -687,6 +701,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, ObservatoryError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn parses_and_validates_security_headers() {
+        let yaml = "api:\n  security_headers:\n    disabled:\n      - Referrer-Policy\n    headers:\n      X-Frame-Options: DENY\n";
+        let config = ProjectConfig::parse(yaml, ConfigFormat::Yaml).unwrap();
+        let headers = config.security_headers().effective_headers();
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "X-Frame-Options" && value == "DENY"));
+        assert!(!headers.iter().any(|(name, _)| name == "Referrer-Policy"));
+        assert_eq!(
+            config
+                .resolved(None, None)
+                .unwrap()
+                .api
+                .security_headers
+                .effective_headers()
+                .len(),
+            3
+        );
+
+        for yaml in [
+            "api:\n  security_headers:\n    headers:\n      X-Custom: value\n",
+            "api:\n  security_headers:\n    headers:\n      X-Frame-Options: \"DENY\\r\\nInjected: yes\"\n",
+            "api:\n  security_headers:\n    disabled:\n      - Set-Cookie\n",
+        ] {
+            let error = ProjectConfig::parse(yaml, ConfigFormat::Yaml).unwrap_err();
+            assert!(matches!(error, ObservatoryError::InvalidInput(_)), "{yaml}");
+        }
     }
 
     #[test]

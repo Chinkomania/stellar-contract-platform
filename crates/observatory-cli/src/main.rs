@@ -1004,6 +1004,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                     .webhook_store_path()
                     .map(std::path::Path::to_path_buf),
                 trusted_proxies: project.trusted_proxies(),
+                security_headers: project.security_headers(),
             };
             let webhooks = match &config.webhook_store_path {
                 Some(path) => observatory_platform::WebhookStore::open(path)?,
@@ -1041,7 +1042,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
         }
         Command::Config(ConfigCommand::Show) => {
             let resolved = project.resolved(cli.profile.as_deref(), config_path.as_deref())?;
-            emit(format, "config.show", &resolved, || {
+            emit(format, cli.compact, "config.show", &resolved, || {
                 print_config(&resolved);
             })?;
             Ok(ObservatoryExit::Success)
@@ -1402,6 +1403,10 @@ fn print_config(config: &observatory_platform::ResolvedConfig) {
             config.api.trusted_proxies.join(", ")
         );
     }
+    println!(
+        "api.security_headers.enabled: {}",
+        config.api.security_headers.enabled
+    );
     println!("ci.fail_on: {}", config.ci.fail_on.join(", "));
     match &config.audit.enabled {
         Some(enabled) => println!("audit.enabled: {}", enabled.join(", ")),

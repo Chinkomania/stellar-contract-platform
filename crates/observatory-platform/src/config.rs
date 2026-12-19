@@ -38,6 +38,9 @@ pub struct PlatformConfig {
     /// forwarded-header handling.
     #[serde(default)]
     pub trusted_proxies: TrustedProxyConfig,
+    /// Response security headers sent on every API response.
+    #[serde(default)]
+    pub security_headers: SecurityHeadersConfig,
 }
 
 fn default_true() -> bool {
@@ -53,7 +56,140 @@ impl Default for PlatformConfig {
             cors: CorsConfig::default(),
             webhook_store_path: None,
             trusted_proxies: TrustedProxyConfig::default(),
+            security_headers: SecurityHeadersConfig::default(),
         }
+    }
+}
+
+/// Default defensive response headers sent on every API response.
+pub const DEFAULT_SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cache-Control", "no-store"),
+];
+
+/// Header names accepted in [`SecurityHeadersConfig::headers`] and
+/// [`SecurityHeadersConfig::disabled`].
+pub const ALLOWED_SECURITY_HEADER_NAMES: &[&str] = &[
+    "X-Content-Type-Options",
+    "Referrer-Policy",
+    "Cache-Control",
+    "X-Frame-Options",
+    "Content-Security-Policy",
+    "Permissions-Policy",
+    "Strict-Transport-Security",
+    "Cross-Origin-Opener-Policy",
+    "Cross-Origin-Resource-Policy",
+];
+
+/// Configuration for defensive API response headers.
+///
+/// Defaults are enabled. `disabled` omits named default headers, and `headers`
+/// adds or overrides headers from the small set of allowed defensive names.
+/// Configured values must not contain control characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityHeadersConfig {
+    /// Send the default security headers. Defaults to true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Additional or overriding headers, keyed by header name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Default header names to omit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        SecurityHeadersConfig {
+            enabled: true,
+            headers: BTreeMap::new(),
+            disabled: Vec::new(),
+        }
+    }
+}
+
+/// Return the canonical allowed spelling of a configured header name.
+#[must_use]
+pub fn canonical_security_header_name(name: &str) -> Option<&'static str> {
+    ALLOWED_SECURITY_HEADER_NAMES
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Whether a configured header value contains no control characters.
+#[must_use]
+pub fn is_valid_security_header_value(value: &str) -> bool {
+    !value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+}
+
+impl SecurityHeadersConfig {
+    /// Reject unknown header names and values containing control characters.
+    pub fn validate(&self) -> Result<()> {
+        for name in &self.disabled {
+            if canonical_security_header_name(name).is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "security header `{name}` is not in the allowed header set"
+                )));
+            }
+        }
+        for (name, value) in &self.headers {
+            if canonical_security_header_name(name).is_none() {
+                return Err(ObservatoryError::invalid(format!(
+                    "security header `{name}` is not in the allowed header set"
+                )));
+            }
+            if !is_valid_security_header_value(value) {
+                return Err(ObservatoryError::invalid(format!(
+                    "security header `{name}` value must not contain control characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The effective headers in emission order, with no duplicate names.
+    ///
+    /// Returns nothing when disabled. Defaults are applied first, disabled
+    /// defaults are skipped, and explicit `headers` override values or add
+    /// headers before any duplicates are collapsed.
+    #[must_use]
+    pub fn effective_headers(&self) -> Vec<(String, String)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let disabled: Vec<&str> = self
+            .disabled
+            .iter()
+            .filter_map(|name| canonical_security_header_name(name))
+            .collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut set = |name: &str, value: &str| {
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                existing.1 = value.to_string();
+            } else {
+                out.push((name.to_string(), value.to_string()));
+            }
+        };
+        for (name, value) in DEFAULT_SECURITY_HEADERS {
+            if !disabled.contains(name) {
+                set(name, value);
+            }
+        }
+        for (name, value) in &self.headers {
+            if let Some(canonical) = canonical_security_header_name(name) {
+                if is_valid_security_header_value(value) {
+                    set(canonical, value);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -275,6 +411,7 @@ impl PlatformConfig {
             ObservatoryError::invalid(format!("invalid platform configuration: {error}"))
         })?;
         config.trusted_proxies.validate()?;
+        config.security_headers.validate()?;
         Ok(config)
     }
 
@@ -460,6 +597,70 @@ mod tests {
             );
         }
         assert!(PlatformConfig::default().trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn security_headers_default_enable_and_validate() {
+        let config = PlatformConfig::default();
+        let headers = config.security_headers.effective_headers();
+        assert_eq!(
+            headers,
+            vec![
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ("Referrer-Policy".to_string(), "no-referrer".to_string()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ]
+        );
+
+        let config = PlatformConfig::from_json(&json!({
+            "security_headers": {
+                "disabled": ["Referrer-Policy"],
+                "headers": {
+                    "cache-control": "private, max-age=60",
+                    "X-Frame-Options": "DENY"
+                }
+            }
+        }))
+        .unwrap();
+        let headers = config.security_headers.effective_headers();
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "Cache-Control" && value == "private, max-age=60"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "X-Frame-Options" && value == "DENY"));
+        assert!(!headers.iter().any(|(name, _)| name == "Referrer-Policy"));
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("Cache-Control"))
+                .count(),
+            1
+        );
+
+        for value in ["bad\r\nInjected: yes", "bad\nvalue", "bad\u{7f}"] {
+            let error = PlatformConfig::from_json(&json!({
+                "security_headers": { "headers": { "X-Frame-Options": value } }
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(error, ObservatoryError::InvalidInput(_)),
+                "{value:?}"
+            );
+        }
+        for name in ["Set-Cookie", "X-Custom", "Transfer-Encoding"] {
+            let error = PlatformConfig::from_json(&json!({
+                "security_headers": { "headers": { name: "value" } }
+            }))
+            .unwrap_err();
+            assert!(matches!(error, ObservatoryError::InvalidInput(_)), "{name}");
+        }
+
+        let config = PlatformConfig::from_json(&json!({
+            "security_headers": { "enabled": false }
+        }))
+        .unwrap();
+        assert!(config.security_headers.effective_headers().is_empty());
     }
 
     #[test]
