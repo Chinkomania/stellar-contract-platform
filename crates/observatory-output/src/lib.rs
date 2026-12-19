@@ -254,6 +254,17 @@ mod tests {
                 serde_json::json!({ "status": "PASS", "findings": [] }),
             ),
             (
+                "audit.rules",
+                serde_json::json!({
+                    "rules": [{
+                        "id": "artifact.no-code",
+                        "default_severity": "WARN",
+                        "experimental": false,
+                        "description": "Module contains no code section",
+                    }],
+                }),
+            ),
+            (
                 "deployment",
                 serde_json::json!({
                     "contract_id": "C...",

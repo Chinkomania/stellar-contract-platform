@@ -1357,6 +1357,78 @@ fn schema_command_does_not_require_a_config_file() {
 }
 
 #[test]
+fn audit_rules_lists_every_rule_in_text_and_json() {
+    let text = binary()
+        .args(["audit", "rules"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Audit rules:"))
+        .stdout(predicate::str::contains(
+            "artifact.no-code\tWARN\tstable\tModule contains no code section",
+        ))
+        .stdout(predicate::str::contains(
+            "artifact.memory64\tWARN\texperimental\t",
+        ))
+        .stdout(predicate::str::contains("25 rules (14 experimental)"))
+        .get_output()
+        .stdout
+        .clone();
+    let quiet = binary()
+        .args(["audit", "rules", "--quiet"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Audit rules:").not())
+        .stdout(predicate::str::contains("25 rules").not())
+        .stdout(predicate::str::contains("artifact.no-code\tWARN\tstable"))
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(text).unwrap();
+    for id in observatory_audit::RULE_IDS {
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.split('\t').next() == Some(*id))
+                .count(),
+            1,
+            "rule `{id}` must appear once in text output"
+        );
+    }
+    assert!(quiet.len() < text.len());
+
+    let first = binary()
+        .args(["audit", "rules", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let second = binary()
+        .args(["audit", "rules", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(first, second, "JSON rules output must be deterministic");
+    let document: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(document["kind"], "audit.rules");
+    let rules = document["data"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), observatory_audit::RULE_IDS.len());
+    let ids: Vec<&str> = rules
+        .iter()
+        .map(|rule| rule["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, observatory_audit::RULE_IDS);
+    for rule in rules {
+        let id = rule["id"].as_str().unwrap();
+        assert_eq!(
+            rule["experimental"].as_bool().unwrap(),
+            observatory_audit::EXPERIMENTAL_RULE_IDS.contains(&id)
+        );
+    }
+}
+
+#[test]
 fn verify_batch_reports_aggregate_status_from_a_manifest() {
     let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
     let wasm_file = write_temp(&wasm, ".wasm");

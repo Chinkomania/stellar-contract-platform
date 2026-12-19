@@ -105,6 +105,15 @@ Compares the local artifact hash against the deployed executable hash.
 These are the defaults. `ci.fail_on` in the project configuration selects which
 statuses fail; see [verification.md](verification.md#artifact-verification).
 
+### `audit rules`
+
+Lists every audit rule exactly once, sorted by rule id, with its default
+severity, `stable` or `experimental` status, and short description. Text mode
+prints tab-separated columns; `--quiet` omits the heading and summary line.
+`--json` / `--format json` emits the `audit.rules` report envelope with the same
+registry used by `inspect --security`, configuration validation, and
+suppressions. See [security.md](security.md#rules).
+
 ### `verify metadata <FILE>` and `verify compare <LEFT> <RIGHT>`
 
 Parse and compare build metadata JSON documents.

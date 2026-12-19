@@ -148,6 +148,9 @@ enum Command {
     /// Verify a local artifact against a deployment, or compare build metadata.
     #[command(subcommand)]
     Verify(VerifyCommand),
+    /// Inspect audit rules and their metadata.
+    #[command(subcommand)]
+    Audit(AuditCommand),
     /// Report embedded environment and build metadata for reproducibility.
     Repro {
         /// Path to a `.wasm` file.
@@ -297,6 +300,12 @@ struct BatchEntry {
 }
 
 #[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// List every audit rule with severity, experimental status, and description.
+    Rules,
+}
+
+#[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Print the effective merged configuration for the selected profile.
     Show,
@@ -378,6 +387,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Fingerprint { .. } => "fingerprint",
         Command::Deployment(_) => "deployment",
         Command::Verify(_) => "verify",
+        Command::Audit(_) => "audit",
         Command::Repro { .. } => "repro",
         Command::Api(_) => "api",
         Command::Config(_) => "config",
@@ -388,6 +398,10 @@ fn command_name(command: &Command) -> &'static str {
 }
 
 const SCHEMAS: &[(&str, &str)] = &[
+    (
+        "audit.rules",
+        include_str!("../../../docs/schemas/audit.rules.schema.json"),
+    ),
     (
         "compat",
         include_str!("../../../docs/schemas/compat.schema.json"),
@@ -623,7 +637,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             if let Some(section) = section {
                 payload["section"] = section;
             }
-            emit(format, cli.compact, "inspect", &payload, || print_inspect(&payload))?;
+            emit(format, cli.compact, "inspect", &payload, || {
+                print_inspect(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Spec {
@@ -659,11 +675,15 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 if empty {
                     return Err(ObservatoryError::invalid(format!("no type named `{name}`")));
                 }
-                emit(format, cli.compact, "spec.type", &payload, || print_type(&spec, name))?;
+                emit(format, cli.compact, "spec.type", &payload, || {
+                    print_type(&spec, name)
+                })?;
                 return Ok(ObservatoryExit::Success);
             }
             let payload = serde_json::json!({ "spec": &spec, "summary": &summary });
-            emit(format, cli.compact, "spec", &payload, || print_spec(&spec, &summary))?;
+            emit(format, cli.compact, "spec", &payload, || {
+                print_spec(&spec, &summary)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Events {
@@ -705,7 +725,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 "returned": filtered.len(),
                 "events": filtered,
             });
-            emit(format, cli.compact, "events", &payload, || print_events(&payload))?;
+            emit(format, cli.compact, "events", &payload, || {
+                print_events(&payload)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Diff { old, new, markdown } => {
@@ -742,7 +764,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
             let assessment = assess(&old_interface, &new_interface, policy);
-            emit(format, cli.compact, "compat", &assessment, || print_compat(&assessment))?;
+            emit(format, cli.compact, "compat", &assessment, || {
+                print_compat(&assessment)
+            })?;
             Ok(match assessment.status {
                 CompatibilityStatus::Incompatible => ObservatoryExit::Incompatible,
                 _ => ObservatoryExit::Success,
@@ -785,7 +809,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 let _ = Endpoint::parse(url)?;
             }
             let info = observatory_deployment::inspect(&client, contract)?;
-            emit(format, cli.compact, "deployment", &info, || print_deployment(&info))?;
+            emit(format, cli.compact, "deployment", &info, || {
+                print_deployment(&info)
+            })?;
             Ok(ObservatoryExit::Success)
         }
         Command::Deployment(DeploymentCommand::Compare {
@@ -811,9 +837,13 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 right_fixture.as_deref(),
             )?;
             let comparison = observatory_deployment::compare_networks(left, right);
-            emit(format, cli.compact, "deployment.compare", &comparison, || {
-                print_network_comparison(&comparison)
-            })?;
+            emit(
+                format,
+                cli.compact,
+                "deployment.compare",
+                &comparison,
+                || print_network_comparison(&comparison),
+            )?;
             Ok(ObservatoryExit::Success)
         }
         Command::Verify(VerifyCommand::Artifact {
@@ -828,7 +858,9 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             let network = resolve_network(&project, network);
             let result =
                 observatory_verify::verify_local_vs_deployed(&bytes, &client, contract, &network)?;
-            emit(format, cli.compact, "verify", &result, || print_verification(&result))?;
+            emit(format, cli.compact, "verify", &result, || {
+                print_verification(&result)
+            })?;
             Ok(verification_exit(result.status, &failures))
         }
         Command::Verify(VerifyCommand::Interface {
@@ -904,8 +936,17 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                 )?);
             }
             let batch = observatory_verify::BatchVerification::from_results(results);
-            emit(format, cli.compact, "verify.batch", &batch, || print_batch(&batch))?;
+            emit(format, cli.compact, "verify.batch", &batch, || {
+                print_batch(&batch)
+            })?;
             Ok(verification_exit(batch.status(), &failures))
+        }
+        Command::Audit(AuditCommand::Rules) => {
+            let payload = serde_json::json!({ "rules": observatory_audit::RULE_REGISTRY });
+            emit(format, cli.compact, "audit.rules", &payload, || {
+                print_audit_rules(cli.quiet);
+            })?;
+            Ok(ObservatoryExit::Success)
         }
         Command::Repro {
             wasm,
@@ -1020,7 +1061,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
         }
         Command::Config(ConfigCommand::Show) => {
             let resolved = project.resolved(cli.profile.as_deref(), config_path.as_deref())?;
-            emit(format, "config.show", &resolved, || {
+            emit(format, cli.compact, "config.show", &resolved, || {
                 print_config(&resolved);
             })?;
             Ok(ObservatoryExit::Success)
@@ -1731,6 +1772,29 @@ fn print_verification(result: &observatory_verify::VerificationResult) {
     println!("local_wasm_hash: {}", result.local_wasm_hash);
     if let Some(deployed) = &result.deployed_wasm_hash {
         println!("deployed_wasm_hash: {deployed}");
+    }
+}
+
+fn print_audit_rules(quiet: bool) {
+    let rules = observatory_audit::RULE_REGISTRY;
+    if !quiet {
+        println!("Audit rules:");
+    }
+    for rule in rules {
+        let severity = match rule.default_severity {
+            observatory_audit::FindingSeverity::Error => "ERROR",
+            observatory_audit::FindingSeverity::Warn => "WARN",
+        };
+        let status = if rule.experimental {
+            "experimental"
+        } else {
+            "stable"
+        };
+        println!("{}\t{severity}\t{status}\t{}", rule.id, rule.description);
+    }
+    if !quiet {
+        let experimental = rules.iter().filter(|rule| rule.experimental).count();
+        println!("{} rules ({experimental} experimental)", rules.len());
     }
 }
 
