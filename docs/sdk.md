@@ -35,7 +35,21 @@ fn main() -> Result<(), ClientError> {
 ```
 
 Methods: `health`, `readiness`, `version`, `inspect`, `spec`, `diff`,
-`compatibility`, `fingerprint`, and `security`.
+`compatibility`, `fingerprint`, `security`, `events`, `create_job`, `list_jobs`,
+`get_job`, `cancel_job`, `create_key`, `list_keys`, `revoke_key`,
+`create_webhook`, `list_webhooks`, `get_webhook`, `update_webhook`,
+`delete_webhook`, and `audit_events`.
+
+- **New endpoints**: request and response models mirror the API DTOs
+  (`EventsRequest`, `CreateJobRequest`, `CreateKeyRequest`,
+  `CreateWebhookRequest`, `UpdateWebhookRequest`, `Page`, `Job`,
+  `ApiKeyRecord`, `WebhookSubscription`, `AuditEvent`, and so on). Optional
+  response fields use serde defaults.
+- **Secrets**: `CreatedApiKey::plaintext` and `CreatedWebhook::secret` are only
+  present in create responses and are rendered as `[REDACTED]` by `Debug`.
+- **Endpoint errors**: every method maps 401, 403, 404 (where the resource can
+  be missing), and 429 to `ClientError::Api` with the typed status and
+  `ApiErrorCode`.
 
 - **Authentication**: `.api_key(key)` sends `X-API-Key`. The key is never
   logged.
