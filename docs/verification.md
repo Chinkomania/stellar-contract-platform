@@ -84,3 +84,30 @@ stellar-contract-platform verify compare build-a.json build-b.json --json
 ```
 
 The comparison reports `equal`, `compared_keys`, and `differences`.
+
+### SDK version compatibility
+
+When either metadata document records `rssdkver`, `verify compare` also includes
+`sdk_version`, preserving the raw values and parsing each conservatively as
+`major.minor.patch` with optional `-pre-release` and `+build` or `#revision`
+suffixes (the `22.0.0#abc123` form emitted by Soroban builds is supported).
+Values that do not match that shape are left unparsed (`left_parsed` /
+`right_parsed` are `null`) and classified as `unknown`; they never abort the
+rest of the comparison.
+
+| Classification | Meaning |
+| -------------- | ------- |
+| `equal` | Raw strings are identical and both parse. |
+| `build` | Same major/minor/patch and pre-release; only build/revision differs. |
+| `pre_release` | Same major/minor/patch; pre-release identifiers differ. |
+| `patch` | Same major and minor; patch differs. |
+| `minor` | Same major; minor differs. |
+| `major` | Major differs. |
+| `unknown` | One or both versions are missing or unparsable. |
+
+The report also carries parsed components, `same_major` / `same_minor`, the
+applied `policy`, and `compatible`. `--sdk-policy` selects the highest accepted
+difference: `exact` (the default, matching the historical raw equality
+comparison), `patch`, `minor`, or `major`. `unknown` is never compatible. The
+top-level `equal` field and the differences list remain raw equality comparisons
+regardless of the SDK policy.

@@ -272,6 +272,9 @@ enum VerifyCommand {
         left: PathBuf,
         /// Right metadata JSON file.
         right: PathBuf,
+        /// Highest SDK version difference accepted as compatible.
+        #[arg(long, value_enum, default_value_t = SdkPolicyArg::Exact)]
+        sdk_policy: SdkPolicyArg,
     },
     /// Verify every artifact listed in a batch manifest.
     Batch {
@@ -354,6 +357,29 @@ enum ApiCommand {
     },
     /// Print the OpenAPI document.
     Openapi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SdkPolicyArg {
+    /// Only byte-identical SDK versions are compatible.
+    Exact,
+    /// Patch-level differences with the same major/minor are compatible.
+    Patch,
+    /// Minor-level differences with the same major are also compatible.
+    Minor,
+    /// Any parsed difference is compatible.
+    Major,
+}
+
+impl From<SdkPolicyArg> for observatory_verify::SdkCompatibilityPolicy {
+    fn from(value: SdkPolicyArg) -> Self {
+        match value {
+            SdkPolicyArg::Exact => Self::Exact,
+            SdkPolicyArg::Patch => Self::Patch,
+            SdkPolicyArg::Minor => Self::Minor,
+            SdkPolicyArg::Major => Self::Major,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -894,10 +920,18 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Verify(VerifyCommand::Compare { left, right }) => {
+        Command::Verify(VerifyCommand::Compare {
+            left,
+            right,
+            sdk_policy,
+        }) => {
             let left = observatory_verify::BuildMetadata::from_json(&read_json(left)?)?;
             let right = observatory_verify::BuildMetadata::from_json(&read_json(right)?)?;
-            let comparison = observatory_verify::compare_build_metadata(&left, &right);
+            let comparison = observatory_verify::compare_build_metadata_with_policy(
+                &left,
+                &right,
+                (*sdk_policy).into(),
+            );
             emit(format, cli.compact, "verify.compare", &comparison, || {
                 println!("equal: {}", comparison.equal);
                 for difference in &comparison.differences {
@@ -907,6 +941,13 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                         difference.left.as_deref().unwrap_or("<none>"),
                         difference.right.as_deref().unwrap_or("<none>")
                     );
+                }
+                if let Some(sdk) = &comparison.sdk_version {
+                    println!(
+                        "sdk_version: {:?} (compatible: {}, policy: {:?})",
+                        sdk.classification, sdk.compatible, sdk.policy
+                    );
+                    println!("  {}", sdk.detail);
                 }
             })?;
             Ok(ObservatoryExit::Success)

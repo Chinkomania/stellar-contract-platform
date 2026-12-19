@@ -1357,6 +1357,74 @@ fn schema_command_does_not_require_a_config_file() {
 }
 
 #[test]
+fn verify_compare_classifies_sdk_versions_under_a_policy() {
+    let left = write_temp(br#"{"rssdkver":"22.0.0","rsver":"1.85.0"}"#, ".json");
+    let right = write_temp(br#"{"rssdkver":"22.0.1","rsver":"1.86.0"}"#, ".json");
+    let unparsable = write_temp(br#"{"rssdkver":"nightly","rsver":"1.86.0"}"#, ".json");
+    let left = left.path().to_str().unwrap();
+    let right = right.path().to_str().unwrap();
+    let unparsable = unparsable.path().to_str().unwrap();
+
+    let output = binary()
+        .args(["verify", "compare", left, right, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["equal"], false);
+    assert_eq!(document["data"]["sdk_version"]["classification"], "patch");
+    assert_eq!(document["data"]["sdk_version"]["same_major"], true);
+    assert_eq!(document["data"]["sdk_version"]["same_minor"], true);
+    assert_eq!(document["data"]["sdk_version"]["policy"], "exact");
+    assert_eq!(document["data"]["sdk_version"]["compatible"], false);
+    assert_eq!(document["data"]["sdk_version"]["left_parsed"]["patch"], 0);
+    assert_eq!(document["data"]["sdk_version"]["right_parsed"]["patch"], 1);
+
+    binary()
+        .args([
+            "verify",
+            "compare",
+            left,
+            right,
+            "--sdk-policy",
+            "patch",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"classification\": \"patch\""))
+        .stdout(predicate::str::contains("\"policy\": \"patch\""))
+        .stdout(predicate::str::contains("\"compatible\": true"));
+
+    binary()
+        .args(["verify", "compare", left, right, "--sdk-policy", "minor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "sdk_version: Patch (compatible: true",
+        ));
+
+    binary()
+        .args(["verify", "compare", left, right, "--sdk-policy", "bogus"])
+        .assert()
+        .code(2);
+
+    let output = binary()
+        .args(["verify", "compare", left, unparsable, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["sdk_version"]["classification"], "unknown");
+    assert!(document["data"]["sdk_version"]["right_parsed"].is_null());
+    assert_eq!(document["data"]["differences"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn audit_rules_lists_every_rule_in_text_and_json() {
     let text = binary()
         .args(["audit", "rules"])

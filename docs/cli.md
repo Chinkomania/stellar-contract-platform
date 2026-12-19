@@ -116,7 +116,10 @@ suppressions. See [security.md](security.md#rules).
 
 ### `verify metadata <FILE>` and `verify compare <LEFT> <RIGHT>`
 
-Parse and compare build metadata JSON documents.
+Parse and compare build metadata JSON documents. `verify compare` reports the
+semantic `rssdkver` classification and accepts `--sdk-policy
+<exact|patch|minor|major>` (default `exact`); see
+[verification.md](verification.md#sdk-version-compatibility).
 
 ### `repro <WASM> [--reference <WASM>]`
 
