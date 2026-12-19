@@ -1607,6 +1607,189 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
 }
 
 #[test]
+fn verify_batch_recursive_discovers_sorted_artifacts_and_honours_depth() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let fixture = instance_fixture([7u8; 32]);
+    let fixture_file = write_temp(fixture.as_bytes(), ".json");
+    let fixture_path = fixture_file.path().to_str().unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    for relative in [
+        "b.wasm",
+        "a.wasm",
+        "nested/c.wasm",
+        "nested/deep/d.wasm",
+        ".hidden/ignored.wasm",
+        "target/ignored.wasm",
+        "node_modules/ignored.wasm",
+        "notes.txt",
+    ] {
+        let path = root.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &wasm).unwrap();
+    }
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("\"kind\": \"verify.batch\""))
+        .stdout(predicate::str::contains("\"total\": 4"))
+        .stdout(predicate::str::contains("\"mismatched\": 4"))
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let results = document["data"]["results"].as_array().unwrap();
+    let suffixes: Vec<String> = results
+        .iter()
+        .map(|result| {
+            let artifact = result["artifact"].as_str().unwrap().replace('\\', "/");
+            artifact
+                .rsplit_once("/")
+                .map(|(_, tail)| tail.to_string())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(suffixes, ["a.wasm", "b.wasm", "c.wasm", "d.wasm"]);
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+            "--max-depth",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["summary"]["total"], 3);
+
+    let output = binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+            "--max-depth",
+            "0",
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .get_output()
+        .stdout
+        .clone();
+    let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(document["data"]["summary"]["total"], 2);
+}
+
+#[test]
+fn verify_batch_recursive_rejects_invalid_inputs() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let fixture_file = write_temp(instance_fixture([7u8; 32]).as_bytes(), ".json");
+    let fixture_path = fixture_file.path().to_str().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.wasm"), &wasm).unwrap();
+
+    let missing = root.path().join("missing");
+    binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            missing.to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot read recursive directory"));
+
+    let empty = tempfile::tempdir().unwrap();
+    binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            empty.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no .wasm artifacts found"));
+
+    binary()
+        .args([
+            "verify",
+            "batch",
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--recursive requires --contract"));
+
+    let manifest = write_temp(br#"{"entries":[]}"#, ".json");
+    binary()
+        .args([
+            "verify",
+            "batch",
+            manifest.path().to_str().unwrap(),
+            "--recursive",
+            root.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-fixture",
+            fixture_path,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("either a manifest or --recursive"));
+
+    binary()
+        .args(["verify", "batch"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "requires a manifest or --recursive",
+        ));
+}
+
+#[test]
 fn verify_batch_reports_aggregate_status_from_a_manifest() {
     let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
     let wasm_file = write_temp(&wasm, ".wasm");

@@ -89,6 +89,18 @@ Writing happens after the verification report is emitted. A dump failure
 I/O error) is reported on standard error, and the verification verdict and exit
 code are unchanged. When the flag is absent, output is identical to before.
 
+## Batch verification
+
+`verify batch` verifies several artifacts against fixture-backed deployments and
+reports one aggregate status. Manifest mode lists each entry explicitly; see
+[cli.md](cli.md#batch-verification). `--recursive <DIR> --contract <ID>
+--rpc-fixture <FILE>` discovers `.wasm` files under `DIR` instead, sorting
+paths lexicographically. Hidden directories, `target`, `node_modules`, and
+symlinks are skipped; `--max-depth` bounds recursion (default and maximum `32`).
+Each result records its `artifact` path, unreadable or failing artifacts become
+entry-level `ERROR` results rather than aborting the batch, and an empty or
+missing directory is a validation error.
+
 ## Build metadata
 
 `verify metadata <file>` parses a build metadata JSON document and prints its

@@ -282,10 +282,22 @@ enum VerifyCommand {
         #[arg(long, value_enum, default_value_t = SdkPolicyArg::Exact)]
         sdk_policy: SdkPolicyArg,
     },
-    /// Verify every artifact listed in a batch manifest.
+    /// Verify every artifact listed in a batch manifest or discovered recursively.
     Batch {
         /// JSON manifest with an `entries` array (see docs/cli.md).
-        manifest: PathBuf,
+        manifest: Option<PathBuf>,
+        /// Discover `.wasm` artifacts under DIR instead of reading a manifest.
+        #[arg(long, value_name = "DIR")]
+        recursive: Option<PathBuf>,
+        /// Contract id applied to every artifact discovered with `--recursive`.
+        #[arg(long, requires = "recursive")]
+        contract: Option<String>,
+        /// JSON fixture applied to every artifact discovered with `--recursive`.
+        #[arg(long, value_name = "FILE", requires = "recursive")]
+        rpc_fixture: Option<PathBuf>,
+        /// Maximum directory depth beneath `--recursive` (0 = only DIR itself).
+        #[arg(long, requires = "recursive")]
+        max_depth: Option<usize>,
         /// Fallback network for entries that omit `network`.
         #[arg(long)]
         network: Option<String>,
@@ -975,30 +987,109 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             })?;
             Ok(ObservatoryExit::Success)
         }
-        Command::Verify(VerifyCommand::Batch { manifest, network }) => {
+        Command::Verify(VerifyCommand::Batch {
+            manifest,
+            recursive,
+            contract,
+            rpc_fixture,
+            max_depth,
+            network,
+        }) => {
             let failures = verification_failure_policy(&project)?;
-            let value = read_json(manifest)?;
-            let manifest: BatchManifest = serde_json::from_value(value).map_err(|error| {
-                ObservatoryError::invalid(format!("invalid batch manifest: {error}"))
-            })?;
-            if manifest.entries.is_empty() {
-                return Err(ObservatoryError::invalid(
-                    "batch manifest must contain at least one entry",
-                ));
-            }
-            let mut results = Vec::with_capacity(manifest.entries.len());
-            for entry in &manifest.entries {
-                let bytes = observatory_wasm::load_file(&entry.artifact)?;
-                let client = fixture_client(&entry.rpc_fixture)?;
-                let choice = entry.network.clone().or_else(|| network.clone());
-                let network = resolve_network(&project, &choice);
-                results.push(observatory_verify::verify_local_vs_deployed(
-                    &bytes,
-                    &client,
-                    &entry.contract,
-                    &network,
-                )?);
-            }
+            let results = match (manifest, recursive) {
+                (Some(_), Some(_)) => {
+                    return Err(ObservatoryError::invalid(
+                        "verify batch accepts either a manifest or --recursive <DIR>, not both",
+                    ));
+                }
+                (None, None) => {
+                    return Err(ObservatoryError::invalid(
+                        "verify batch requires a manifest or --recursive <DIR>",
+                    ));
+                }
+                (Some(manifest), None) => {
+                    let value = read_json(manifest)?;
+                    let manifest: BatchManifest =
+                        serde_json::from_value(value).map_err(|error| {
+                            ObservatoryError::invalid(format!("invalid batch manifest: {error}"))
+                        })?;
+                    if manifest.entries.is_empty() {
+                        return Err(ObservatoryError::invalid(
+                            "batch manifest must contain at least one entry",
+                        ));
+                    }
+                    let mut results = Vec::with_capacity(manifest.entries.len());
+                    for entry in &manifest.entries {
+                        let bytes = observatory_wasm::load_file(&entry.artifact)?;
+                        let client = fixture_client(&entry.rpc_fixture)?;
+                        let choice = entry.network.clone().or_else(|| network.clone());
+                        let network = resolve_network(&project, &choice);
+                        results.push(observatory_verify::verify_local_vs_deployed(
+                            &bytes,
+                            &client,
+                            &entry.contract,
+                            &network,
+                        )?);
+                    }
+                    results
+                }
+                (None, Some(directory)) => {
+                    let contract = contract.as_deref().ok_or_else(|| {
+                        ObservatoryError::invalid("--recursive requires --contract")
+                    })?;
+                    let rpc_fixture = rpc_fixture.as_ref().ok_or_else(|| {
+                        ObservatoryError::invalid("--recursive requires --rpc-fixture")
+                    })?;
+                    // Validate the shared fixture once so a malformed fixture is a
+                    // usage/input error rather than an error on every artifact.
+                    fixture_client(rpc_fixture)?;
+                    let paths = observatory_verify::discover_wasm_artifacts(directory, *max_depth)?;
+                    if paths.is_empty() {
+                        return Err(ObservatoryError::invalid(format!(
+                            "no .wasm artifacts found under `{}`",
+                            directory.display()
+                        )));
+                    }
+                    let resolved_network = resolve_network(&project, network);
+                    let mut results = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let artifact = path.display().to_string();
+                        let mut result = match observatory_wasm::load_file(&path) {
+                            Ok(bytes) => match fixture_client(rpc_fixture) {
+                                Ok(client) => match observatory_verify::verify_local_vs_deployed(
+                                    &bytes,
+                                    &client,
+                                    contract,
+                                    &resolved_network,
+                                ) {
+                                    Ok(result) => result,
+                                    Err(error) => batch_entry_error(
+                                        contract,
+                                        &resolved_network,
+                                        &artifact,
+                                        format!("verification failed: {error}"),
+                                    ),
+                                },
+                                Err(error) => batch_entry_error(
+                                    contract,
+                                    &resolved_network,
+                                    &artifact,
+                                    format!("invalid rpc fixture: {error}"),
+                                ),
+                            },
+                            Err(error) => batch_entry_error(
+                                contract,
+                                &resolved_network,
+                                &artifact,
+                                format!("cannot read artifact: {error}"),
+                            ),
+                        };
+                        result.artifact = Some(artifact);
+                        results.push(result);
+                    }
+                    results
+                }
+            };
             let batch = observatory_verify::BatchVerification::from_results(results);
             emit(format, cli.compact, "verify.batch", &batch, || {
                 print_batch(&batch)
@@ -1947,6 +2038,23 @@ fn print_audit_rules(quiet: bool) {
     if !quiet {
         let experimental = rules.iter().filter(|rule| rule.experimental).count();
         println!("{} rules ({experimental} experimental)", rules.len());
+    }
+}
+
+fn batch_entry_error(
+    contract: &str,
+    network: &str,
+    artifact: &str,
+    detail: String,
+) -> observatory_verify::VerificationResult {
+    observatory_verify::VerificationResult {
+        status: VerificationStatus::Error,
+        contract_id: contract.to_string(),
+        network: network.to_string(),
+        local_wasm_hash: String::new(),
+        deployed_wasm_hash: None,
+        detail,
+        artifact: Some(artifact.to_string()),
     }
 }
 

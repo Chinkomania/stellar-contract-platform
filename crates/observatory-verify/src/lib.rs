@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use observatory_compat::{assess, CompatibilityAssessment, CompatibilityPolicy};
 use observatory_core::limits::MAX_SPEC_ENTRIES;
@@ -53,6 +54,9 @@ pub struct VerificationResult {
     pub deployed_wasm_hash: Option<String>,
     /// A human-readable explanation.
     pub detail: String,
+    /// Artifact path for batch results produced by recursive discovery, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
 }
 
 /// Environment metadata embedded in `contractenvmetav0`.
@@ -861,7 +865,94 @@ pub fn verify_local_vs_deployed<T: Transport>(
         local_wasm_hash: local_hash,
         deployed_wasm_hash: deployment.wasm_hash,
         detail,
+        artifact: None,
     })
+}
+
+/// Maximum recursion depth used by [`discover_wasm_artifacts`] when no explicit
+/// limit is supplied, and the largest explicit limit accepted.
+pub const MAX_DISCOVERY_DEPTH: usize = 32;
+/// Maximum number of artifacts one recursive discovery returns.
+pub const MAX_DISCOVERED_ARTIFACTS: usize = 10_000;
+const IGNORED_DISCOVERY_DIRECTORIES: &[&str] = &["node_modules", "target"];
+
+/// Recursively discover `.wasm` files beneath `root` in lexicographic order.
+///
+/// Rules: only regular files with a case-insensitive `.wasm` extension count;
+/// hidden directories (leading `.`) and `target`/`node_modules` are skipped;
+/// symlinks are never followed; traversal depth is bounded by `max_depth`
+/// (0 inspects only `root`, the default is [`MAX_DISCOVERY_DEPTH`]) and the
+/// result count by [`MAX_DISCOVERED_ARTIFACTS`]. A missing, non-directory, or
+/// unreadable root is a validation error; an empty result is returned to the
+/// caller to reject.
+pub fn discover_wasm_artifacts(root: &Path, max_depth: Option<usize>) -> Result<Vec<PathBuf>> {
+    let metadata = std::fs::metadata(root).map_err(|error| {
+        ObservatoryError::invalid(format!(
+            "cannot read recursive directory `{}`: {error}",
+            root.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(ObservatoryError::invalid(format!(
+            "recursive path `{}` is not a directory",
+            root.display()
+        )));
+    }
+    let limit = max_depth
+        .unwrap_or(MAX_DISCOVERY_DEPTH)
+        .min(MAX_DISCOVERY_DEPTH);
+    let mut artifacts = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    while let Some((directory, depth)) = pending.pop() {
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            ObservatoryError::invalid(format!(
+                "cannot read directory `{}`: {error}",
+                directory.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                ObservatoryError::invalid(format!(
+                    "cannot read directory entry in `{}`: {error}",
+                    directory.display()
+                ))
+            })?;
+            let file_type = entry.file_type().map_err(|error| {
+                ObservatoryError::invalid(format!(
+                    "cannot inspect `{}`: {error}",
+                    entry.path().display()
+                ))
+            })?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || IGNORED_DISCOVERY_DIRECTORIES.contains(&name.as_ref()) {
+                    continue;
+                }
+                if depth < limit {
+                    pending.push((path, depth + 1));
+                }
+            } else if file_type.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("wasm"))
+            {
+                artifacts.push(path);
+                if artifacts.len() > MAX_DISCOVERED_ARTIFACTS {
+                    return Err(ObservatoryError::invalid(format!(
+                        "recursive discovery exceeded the {MAX_DISCOVERED_ARTIFACTS} artifact limit"
+                    )));
+                }
+            }
+        }
+    }
+    artifacts.sort();
+    Ok(artifacts)
 }
 
 /// Aggregate counts for a batch verification.
@@ -1545,6 +1636,7 @@ mod tests {
             local_wasm_hash: observatory_wasm::artifact_fingerprint(local_wasm),
             deployed_wasm_hash: Some("00".repeat(32)),
             detail: String::new(),
+            artifact: None,
         }
     }
 

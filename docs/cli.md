@@ -257,3 +257,27 @@ fixture-backed RPC transport and exits with an aggregate status (`0` all match,
 configuration, then `testnet`. The JSON report (`kind: verify.batch`) contains
 each result plus `summary.total`, `matched`, `mismatched`, and
 `insufficient_data`. No artifact or repository file is written.
+
+### Recursive batch discovery
+
+`verify batch --recursive <DIR> --contract <ID> --rpc-fixture <FILE>` discovers
+built artifacts under a directory tree and verifies each one with the same
+batch model, reporting, and exit codes as manifest mode. It cannot be combined
+with a positional manifest; use one or the other.
+
+Discovery rules:
+
+- only regular files whose extension is `.wasm` (case-insensitive) are
+  candidates;
+- hidden directories (names starting with `.`) and `target`/`node_modules` are
+  skipped;
+- symlinks are never followed, so traversal cannot escape `DIR` or loop;
+- `--max-depth <N>` bounds directory recursion (`0` inspects only `DIR`; the
+  default and maximum are `32`), and discovery fails past `10,000` artifacts;
+- results are sorted lexicographically by path and each result includes its
+  `artifact` path.
+
+A missing/non-directory `DIR`, an empty tree, a missing `--contract` or
+`--rpc-fixture`, or a malformed fixture is an input/usage error (exit `2`).
+Per-artifact read or verification failures become `ERROR` entries in the batch
+instead of aborting the remaining artifacts.
