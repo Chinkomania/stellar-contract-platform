@@ -1,0 +1,8 @@
+# Strict compatibility policy used by docs/examples/gitlab-ci.yml.
+# Every rule is required. Set a rule to false to relax it into a note.
+function_removal_is_breaking: true
+signature_change_is_breaking: true
+type_removal_is_breaking: true
+type_change_is_breaking: true
+event_removal_is_breaking: true
+event_change_is_breaking: true

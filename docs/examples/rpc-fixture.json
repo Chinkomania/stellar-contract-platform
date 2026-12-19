@@ -1,0 +1,10 @@
+{
+  "getLedgerEntries": {
+    "entries": [
+      {
+        "key": "k",
+        "xdr": "AAAABgAAAAAAAAABCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkAAAAUAAAAAQAAABMAAAAAjJtl5PGeMs/vBLjGsbWwAGea6yGQnGk5SSGtVNME2yMAAAAA"
+      }
+    ]
+  }
+}
