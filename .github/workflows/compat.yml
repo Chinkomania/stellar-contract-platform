@@ -1,0 +1,65 @@
+name: Compatibility gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    name: Baseline vs head interface check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build CLI
+        run: cargo build -p observatory-cli --locked
+      - name: Check compatible fixture pair (strict policy)
+        run: |
+          set -euo pipefail
+          CLI=target/debug/stellar-contract-platform
+          "$CLI" compat fixtures/compat/baseline.wasm fixtures/compat/head.wasm \
+            --policy strict --json > compat-report.json
+          python3 - <<'PY'
+          import json
+          report = json.load(open("compat-report.json", encoding="utf-8"))
+          assert report["data"]["status"] == "compatible", report
+          print("compatible fixture pair passed")
+          PY
+      - name: Check intentionally incompatible fixture pair fails with exit 6
+        run: |
+          set -euo pipefail
+          CLI=target/debug/stellar-contract-platform
+          set +e
+          "$CLI" compat fixtures/compat/negative/baseline.wasm \
+            fixtures/compat/negative/head.wasm --policy strict --json \
+            > compat-negative-report.json
+          code=$?
+          set -e
+          if [ "$code" -ne 6 ]; then
+            echo "expected exit code 6 for incompatible fixtures, got $code"
+            cat compat-negative-report.json
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          report = json.load(open("compat-negative-report.json", encoding="utf-8"))
+          assert report["data"]["status"] == "incompatible", report
+          print("incompatible fixture pair failed with exit 6 as expected")
+          PY
+      - name: Upload compatibility reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-reports
+          path: compat-*-report.json
+          if-no-files-found: ignore
+          retention-days: 7
