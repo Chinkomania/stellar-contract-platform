@@ -14,6 +14,13 @@
 //! A fingerprint covers the *interface only*. Two contracts with the same
 //! interface can have different implementations, so interface equality does not
 //! imply implementation equality.
+//!
+//! Documentation strings are part of the canonical interface by default, so a
+//! doc-only edit changes the fingerprint. Pass
+//! [`CanonicalizeOptions::ignoring_docs`] to [`ContractInterface::fingerprint_with`]
+//! or [`ContractInterface::canonicalize_with`] to clear doc strings first. That
+//! makes the fingerprint insensitive to documentation edits at the cost of not
+//! covering the public documentation itself.
 
 use observatory_core::hash::sha256_hex;
 use observatory_core::{ObservatoryError, Result};
@@ -24,6 +31,35 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the canonical interface representation.
 pub const INTERFACE_SCHEMA_VERSION: &str = "1.0";
+
+/// Options controlling how an interface is canonicalized and fingerprinted.
+///
+/// The default keeps documentation strings included, preserving the existing
+/// canonical JSON and fingerprint digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CanonicalizeOptions {
+    /// Clear documentation strings from every entity before serialization.
+    ///
+    /// Enabling this makes documentation-only edits invisible to the canonical
+    /// JSON and fingerprint. The trade-off is that public documentation is no
+    /// longer covered by the digest, so doc changes alone cannot be detected
+    /// through it.
+    pub ignore_docs: bool,
+}
+
+impl CanonicalizeOptions {
+    /// Default options: documentation strings are kept.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self { ignore_docs: false }
+    }
+
+    /// Clear documentation strings before serialization.
+    #[must_use]
+    pub const fn ignoring_docs() -> Self {
+        Self { ignore_docs: true }
+    }
+}
 
 /// A canonical, order-independent view of a contract's public interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,12 +113,56 @@ impl ContractInterface {
 
     /// Sort all name-keyed collections. Field/parameter/case order is preserved.
     pub fn canonicalize(&mut self) {
+        self.canonicalize_with(CanonicalizeOptions::standard());
+    }
+
+    /// Canonicalize with explicit options, optionally clearing documentation.
+    pub fn canonicalize_with(&mut self, options: CanonicalizeOptions) {
         self.functions.sort_by(|a, b| a.name.cmp(&b.name));
         self.structs.sort_by(|a, b| a.name.cmp(&b.name));
         self.unions.sort_by(|a, b| a.name.cmp(&b.name));
         self.enums.sort_by(|a, b| a.name.cmp(&b.name));
         self.error_enums.sort_by(|a, b| a.name.cmp(&b.name));
         self.events.sort_by(|a, b| a.name.cmp(&b.name));
+        if options.ignore_docs {
+            self.clear_docs();
+        }
+    }
+
+    fn clear_docs(&mut self) {
+        for function in &mut self.functions {
+            function.doc.clear();
+            for input in &mut function.inputs {
+                input.doc.clear();
+            }
+        }
+        for item in &mut self.structs {
+            item.doc.clear();
+            for field in &mut item.fields {
+                field.doc.clear();
+            }
+        }
+        for item in &mut self.unions {
+            item.doc.clear();
+            for case in &mut item.cases {
+                case.doc.clear();
+            }
+        }
+        for item in &mut self.enums {
+            item.doc.clear();
+            for case in &mut item.cases {
+                case.doc.clear();
+            }
+        }
+        for item in &mut self.error_enums {
+            item.doc.clear();
+            for case in &mut item.cases {
+                case.doc.clear();
+            }
+        }
+        for event in &mut self.events {
+            event.doc.clear();
+        }
     }
 
     /// Whether the interface declares nothing.
@@ -201,9 +281,28 @@ impl ContractInterface {
         })
     }
 
+    /// The canonical JSON encoding with explicit canonicalization options.
+    ///
+    /// With [`CanonicalizeOptions::ignoring_docs`] the docs are cleared on a
+    /// copy, so `self` is unchanged.
+    pub fn canonical_json_with(&self, options: CanonicalizeOptions) -> Result<Vec<u8>> {
+        if !options.ignore_docs {
+            return self.canonical_json();
+        }
+        let mut normalized = self.clone();
+        normalized.clear_docs();
+        normalized.canonical_json()
+    }
+
     /// The deterministic SHA-256 fingerprint of the canonical interface.
     pub fn fingerprint(&self) -> Result<String> {
-        Ok(sha256_hex(&self.canonical_json()?))
+        self.fingerprint_with(CanonicalizeOptions::standard())
+    }
+
+    /// The deterministic SHA-256 fingerprint with explicit canonicalization
+    /// options.
+    pub fn fingerprint_with(&self, options: CanonicalizeOptions) -> Result<String> {
+        Ok(sha256_hex(&self.canonical_json_with(options)?))
     }
 
     /// Reconstruct a normalized specification for validation or summarization.
@@ -470,6 +569,77 @@ mod tests {
         };
         assert!(plain.is_subset_of(&documented));
         assert!(documented.is_subset_of(&plain));
+    }
+
+    #[test]
+    fn ignore_docs_option_ignores_documentation_only_edits() {
+        use observatory_testutil::spec::{spec_error_enum, spec_event, spec_union};
+        use stellar_xdr::ScSpecEventParamLocationV0;
+
+        let plain = ContractInterface::from_spec(spec(vec![
+            spec_function("f", &[("x", ScSpecTypeDef::U32)], Some(ScSpecTypeDef::Bool)),
+            spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
+            spec_union("U", &[("A", Some(vec![ScSpecTypeDef::U32]))]),
+            spec_enum("E", &[("A", 0)]),
+            spec_error_enum("Err", &[("Bad", 1)]),
+            spec_event(
+                "evt",
+                &["evt"],
+                &[(
+                    "amount",
+                    ScSpecTypeDef::I128,
+                    ScSpecEventParamLocationV0::Data,
+                )],
+            ),
+        ]));
+
+        let mut documented = plain.clone();
+        documented.functions[0].doc = "function docs".to_string();
+        documented.functions[0].inputs[0].doc = "parameter docs".to_string();
+        documented.structs[0].doc = "struct docs".to_string();
+        documented.structs[0].fields[0].doc = "field docs".to_string();
+        documented.unions[0].doc = "union docs".to_string();
+        documented.unions[0].cases[0].doc = "case docs".to_string();
+        documented.enums[0].doc = "enum docs".to_string();
+        documented.enums[0].cases[0].doc = "enum case docs".to_string();
+        documented.error_enums[0].doc = "error docs".to_string();
+        documented.error_enums[0].cases[0].doc = "error case docs".to_string();
+        documented.events[0].doc = "event docs".to_string();
+
+        // The default keeps documentation, so doc-only edits change the digest.
+        assert_ne!(
+            plain.fingerprint().unwrap(),
+            documented.fingerprint().unwrap()
+        );
+
+        let ignoring = CanonicalizeOptions::ignoring_docs();
+        assert_eq!(
+            plain.fingerprint_with(ignoring).unwrap(),
+            documented.fingerprint_with(ignoring).unwrap()
+        );
+        assert_eq!(
+            plain.canonical_json_with(ignoring).unwrap(),
+            documented.canonical_json_with(ignoring).unwrap()
+        );
+        assert_eq!(
+            plain
+                .fingerprint_with(CanonicalizeOptions::default())
+                .unwrap(),
+            plain.fingerprint().unwrap()
+        );
+        // Serializing with the option does not mutate the interface.
+        assert_eq!(documented.functions[0].doc, "function docs");
+
+        let mut cleared = documented.clone();
+        cleared.canonicalize_with(ignoring);
+        assert_eq!(cleared.fingerprint().unwrap(), plain.fingerprint().unwrap());
+        assert!(cleared.functions[0].doc.is_empty());
+        assert!(cleared.functions[0].inputs[0].doc.is_empty());
+        assert!(cleared.structs[0].fields[0].doc.is_empty());
+        assert!(cleared.unions[0].cases[0].doc.is_empty());
+        assert!(cleared.enums[0].cases[0].doc.is_empty());
+        assert!(cleared.error_enums[0].cases[0].doc.is_empty());
+        assert!(cleared.events[0].doc.is_empty());
     }
 
     #[test]
