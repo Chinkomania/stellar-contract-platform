@@ -18,7 +18,7 @@ pub mod openapi;
 pub mod pagination;
 
 pub use api::{Api, ApiError, API_PREFIX, METRICS_PATH, ROUTES};
-pub use dto::{CompatibilityRequest, DiffRequest, InspectRequest, WasmRequest};
+pub use dto::{CompatibilityRequest, DiffRequest, InspectRequest, VerifyRequest, WasmRequest};
 pub use errors::{entry as error_catalog_entry, ErrorCatalogEntry, ERROR_CATALOG};
 pub use http::{HttpLimits, Request, Response};
 pub use metrics::{Metrics, MetricsDetail, MetricsSnapshot};
