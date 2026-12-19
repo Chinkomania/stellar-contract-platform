@@ -369,6 +369,77 @@ fn events_filters_fixture() {
 }
 
 #[test]
+fn events_filters_by_inclusive_ledger_range() {
+    use stellar_xdr::{Limits, ScSymbol, StringM, WriteXdr};
+    let topic = stellar_xdr::ScVal::Symbol(ScSymbol(StringM::try_from("transfer").unwrap()))
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+    let fixture = format!(
+        r#"{{"events":[
+            {{"ledger":10,"type":"contract","topics":["{topic}"],"data":null}},
+            {{"ledger":11,"type":"contract","topics":["{topic}"],"data":null}},
+            {{"ledger":12,"type":"contract","topics":["{topic}"],"data":null}}
+        ]}}"#
+    );
+    let file = write_temp(fixture.as_bytes(), ".json");
+    let path = file.path().to_str().unwrap();
+
+    let output = binary()
+        .args([
+            "events",
+            path,
+            "--from-ledger",
+            "11",
+            "--to-ledger",
+            "12",
+            "--json",
+        ])
+        .output()
+        .expect("run events");
+    assert!(output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ledgers: Vec<u64> = document["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["ledger"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ledgers, vec![11, 12]);
+    assert_eq!(document["data"]["returned"], 2);
+
+    let point = binary()
+        .args([
+            "events",
+            path,
+            "--from-ledger",
+            "10",
+            "--to-ledger",
+            "10",
+            "--json",
+        ])
+        .output()
+        .expect("run events");
+    assert!(point.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&point.stdout).unwrap();
+    assert_eq!(document["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(document["data"]["events"][0]["ledger"], 10);
+
+    binary()
+        .args([
+            "events",
+            path,
+            "--from-ledger",
+            "12",
+            "--to-ledger",
+            "11",
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("\"code\":\"invalid_input\""));
+}
+
+#[test]
 fn completions_emit_non_empty_scripts() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         binary()

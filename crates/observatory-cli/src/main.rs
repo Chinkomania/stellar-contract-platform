@@ -110,6 +110,12 @@ enum Command {
         /// Filter by event type.
         #[arg(long = "type")]
         event_type: Option<String>,
+        /// Only return events at or after this ledger sequence (inclusive).
+        #[arg(long, value_name = "LEDGER")]
+        from_ledger: Option<u32>,
+        /// Only return events at or before this ledger sequence (inclusive).
+        #[arg(long, value_name = "LEDGER")]
+        to_ledger: Option<u32>,
         /// Limit the number of returned events.
         #[arg(long)]
         limit: Option<usize>,
@@ -678,8 +684,19 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
             contract,
             topic,
             event_type,
+            from_ledger,
+            to_ledger,
             limit,
         } => {
+            let event_filter = observatory_events::EventFilter {
+                contract: contract.clone(),
+                topic: topic.clone(),
+                event_type: event_type.clone(),
+                from_ledger: *from_ledger,
+                to_ledger: *to_ledger,
+                limit: *limit,
+            };
+            event_filter.validate()?;
             let events = match (file, rpc_fixture) {
                 (Some(file), None) => {
                     let text = read_text(file)?;
@@ -697,15 +714,7 @@ fn run(cli: &Cli, format: OutputFormat) -> Result<ObservatoryExit> {
                     ));
                 }
             };
-            let filtered = observatory_events::filter(
-                &events,
-                &observatory_events::EventFilter {
-                    contract: contract.clone(),
-                    topic: topic.clone(),
-                    event_type: event_type.clone(),
-                    limit: *limit,
-                },
-            );
+            let filtered = observatory_events::filter(&events, &event_filter);
             let payload = serde_json::json!({
                 "total": events.len(),
                 "returned": filtered.len(),

@@ -156,6 +156,8 @@ impl Observatory {
                 contract: contract.map(str::to_string),
                 topic: topic.map(str::to_string),
                 event_type: event_type.map(str::to_string),
+                from_ledger: None,
+                to_ledger: None,
                 limit,
             },
         ))

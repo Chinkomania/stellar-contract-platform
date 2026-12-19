@@ -93,8 +93,13 @@ struct RawScValXdr {
 
 /// A filter over a set of events.
 ///
-/// Filters are applied in a fixed order: contract, then type, then topic, then
-/// limit. Each filter that is `None` is a no-op.
+/// Filters are applied in a fixed order: contract, then type, then ledger
+/// range, then topic, then limit. Each filter that is `None` is a no-op.
+///
+/// The ledger range is inclusive on both ends. Events without a ledger
+/// sequence (raw `ContractEvent` inputs) are excluded when either bound is
+/// set. Call [`EventFilter::validate`] before filtering when both bounds may
+/// be supplied by a caller; an inverted range returns an invalid-input error.
 ///
 /// Diagnostic events are filtered like any other event, with one consequence
 /// worth knowing: the contract filter requires an exact `contract_id` match, so
@@ -109,8 +114,29 @@ pub struct EventFilter {
     pub topic: Option<String>,
     /// Only keep events of this type.
     pub event_type: Option<String>,
+    /// Inclusive lower bound on ledger sequence.
+    pub from_ledger: Option<u32>,
+    /// Inclusive upper bound on ledger sequence.
+    pub to_ledger: Option<u32>,
     /// Keep at most this many events (applied last).
     pub limit: Option<usize>,
+}
+
+impl EventFilter {
+    /// Validate the filter bounds.
+    ///
+    /// Returns an invalid-input error when `from_ledger` is greater than
+    /// `to_ledger`.
+    pub fn validate(&self) -> Result<()> {
+        if let (Some(from), Some(to)) = (self.from_ledger, self.to_ledger) {
+            if from > to {
+                return Err(ObservatoryError::invalid(format!(
+                    "from-ledger {from} must be less than or equal to to-ledger {to}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parse an event fixture from a JSON string.
@@ -259,6 +285,16 @@ pub fn filter(events: &[EventRecord], filter: &EventFilter) -> Vec<EventRecord> 
                 .event_type
                 .as_ref()
                 .is_none_or(|kind| event.event_type.eq_ignore_ascii_case(kind))
+        })
+        .filter(|event| {
+            filter
+                .from_ledger
+                .is_none_or(|from| event.ledger.is_some_and(|ledger| ledger >= from))
+        })
+        .filter(|event| {
+            filter
+                .to_ledger
+                .is_none_or(|to| event.ledger.is_some_and(|ledger| ledger <= to))
         })
         .filter(|event| {
             filter.topic.as_ref().is_none_or(|topic| {
@@ -732,6 +768,101 @@ mod tests {
             },
         );
         assert!(limited.is_empty());
+    }
+
+    fn ledger_fixture() -> Value {
+        json!({
+            "events": [
+                { "ledger": 9, "topics": [], "data": null },
+                { "ledger": 10, "topics": [], "data": null },
+                { "ledger": 11, "topics": [], "data": null },
+                { "ledger": 12, "topics": [], "data": null },
+                { "topics": [], "data": null }
+            ]
+        })
+    }
+
+    #[test]
+    fn filters_ledger_range_inclusively() {
+        let events = parse_events(&ledger_fixture()).unwrap();
+        let filtered = filter(
+            &events,
+            &EventFilter {
+                from_ledger: Some(10),
+                to_ledger: Some(11),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|event| event.ledger)
+                .collect::<Vec<_>>(),
+            vec![Some(10), Some(11)]
+        );
+
+        let point = filter(
+            &events,
+            &EventFilter {
+                from_ledger: Some(11),
+                to_ledger: Some(11),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            point.iter().map(|event| event.ledger).collect::<Vec<_>>(),
+            vec![Some(11)]
+        );
+
+        let lower_only = filter(
+            &events,
+            &EventFilter {
+                from_ledger: Some(11),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            lower_only
+                .iter()
+                .map(|event| event.ledger)
+                .collect::<Vec<_>>(),
+            vec![Some(11), Some(12)]
+        );
+
+        let upper_only = filter(
+            &events,
+            &EventFilter {
+                to_ledger: Some(10),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            upper_only
+                .iter()
+                .map(|event| event.ledger)
+                .collect::<Vec<_>>(),
+            vec![Some(9), Some(10)]
+        );
+    }
+
+    #[test]
+    fn validates_ledger_range_ordering() {
+        assert!(EventFilter {
+            from_ledger: Some(10),
+            to_ledger: Some(10),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
+        let error = EventFilter {
+            from_ledger: Some(12),
+            to_ledger: Some(11),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::InvalidInput);
+        assert!(error.to_string().contains("from-ledger 12"));
     }
 
     #[test]
