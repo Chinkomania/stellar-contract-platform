@@ -659,12 +659,10 @@ mod tests {
         let config = ProjectConfig::parse(yaml, ConfigFormat::Yaml).unwrap();
         assert_eq!(config.project.name.as_deref(), Some("demo"));
         assert_eq!(config.network(), Some("testnet"));
-        assert!(
-            !config
-                .compatibility_policy()
-                .unwrap()
-                .function_removal_is_breaking
-        );
+        assert!(!config
+            .compatibility_policy()
+            .unwrap()
+            .is_breaking(observatory_diff::ChangeKind::FunctionRemoved));
 
         let json = r#"{ "project": { "network": "public" } }"#;
         let config = ProjectConfig::parse(json, ConfigFormat::Json).unwrap();

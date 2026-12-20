@@ -612,24 +612,20 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            !config
-                .compatibility_policy_for(Some("testnet"))
-                .unwrap()
-                .function_removal_is_breaking
-        );
+        assert!(!config
+            .compatibility_policy_for(Some("testnet"))
+            .unwrap()
+            .is_breaking(observatory_compat::ChangeKind::FunctionRemoved));
         assert_eq!(
             config.rpc_endpoint_for(Some("testnet")).unwrap(),
             Some("https://testnet.example.org")
         );
 
         // Without a selection the base configuration still applies.
-        assert!(
-            config
-                .compatibility_policy_for(None)
-                .unwrap()
-                .function_removal_is_breaking
-        );
+        assert!(config
+            .compatibility_policy_for(None)
+            .unwrap()
+            .is_breaking(observatory_compat::ChangeKind::FunctionRemoved));
         assert_eq!(
             config.rpc_endpoint_for(None).unwrap(),
             Some("https://base.example.org")
@@ -643,12 +639,10 @@ mod tests {
             crate::ConfigFormat::Yaml,
         )
         .unwrap();
-        assert!(
-            !config
-                .compatibility_policy_for(None)
-                .unwrap()
-                .function_removal_is_breaking
-        );
+        assert!(!config
+            .compatibility_policy_for(None)
+            .unwrap()
+            .is_breaking(observatory_compat::ChangeKind::FunctionRemoved));
     }
 
     #[test]

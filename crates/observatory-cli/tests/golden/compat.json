@@ -22,12 +22,20 @@
       }
     },
     "policy": {
-      "event_change_is_breaking": true,
-      "event_removal_is_breaking": true,
-      "function_removal_is_breaking": true,
-      "signature_change_is_breaking": true,
-      "type_change_is_breaking": true,
-      "type_removal_is_breaking": true
+      "rules": {
+        "event_added": "note",
+        "event_changed": "breaking",
+        "event_removed": "breaking",
+        "event_renamed": "breaking",
+        "function_added": "note",
+        "function_changed": "breaking",
+        "function_removed": "breaking",
+        "function_renamed": "breaking",
+        "type_added": "note",
+        "type_changed": "breaking",
+        "type_removed": "breaking",
+        "type_renamed": "breaking"
+      }
     },
     "reasons": [
       {

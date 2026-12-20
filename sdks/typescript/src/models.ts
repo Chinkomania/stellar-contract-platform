@@ -260,13 +260,10 @@ export interface InterfaceDiff {
 
 export type CompatibilityStatus = "compatible" | "incompatible" | "unknown";
 
+export type ChangeAction = "breaking" | "note";
+
 export interface CompatibilityPolicy {
-  function_removal_is_breaking: boolean;
-  signature_change_is_breaking: boolean;
-  type_removal_is_breaking: boolean;
-  type_change_is_breaking: boolean;
-  event_removal_is_breaking: boolean;
-  event_change_is_breaking: boolean;
+  rules: Record<string, ChangeAction>;
 }
 
 export interface CompatibilityReason {

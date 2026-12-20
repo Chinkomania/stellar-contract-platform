@@ -58,8 +58,41 @@ event_change_is_breaking: false
     #[test]
     fn parses_a_valid_policy() {
         let policy = parse_policy(STRICT_YAML, ConfigFormat::Yaml).unwrap();
-        assert!(policy.function_removal_is_breaking);
-        assert!(policy.event_change_is_breaking);
+        assert!(policy.is_breaking(observatory_compat::ChangeKind::FunctionRemoved));
+        assert!(policy.is_breaking(observatory_compat::ChangeKind::EventChanged));
+    }
+
+    #[test]
+    fn parses_canonical_rules_map_document() {
+        let yaml = "\
+rules:
+  function_added: breaking
+  function_removed: breaking
+  function_changed: note
+  function_renamed: note
+  type_added: note
+  type_removed: note
+  type_renamed: note
+  type_changed: note
+  event_added: note
+  event_removed: note
+  event_renamed: note
+  event_changed: note
+";
+        let policy = parse_policy(yaml, ConfigFormat::Yaml).unwrap();
+        assert!(policy.is_breaking(observatory_compat::ChangeKind::FunctionAdded));
+        assert!(!policy.is_breaking(observatory_compat::ChangeKind::FunctionChanged));
+    }
+
+    #[test]
+    fn rejects_unknown_and_missing_rule_kinds() {
+        let unknown = "rules:\n  not_a_kind: breaking\n";
+        let error = parse_policy(unknown, ConfigFormat::Yaml).unwrap_err();
+        assert!(error.to_string().contains("not_a_kind"), "{error}");
+
+        let missing = "rules:\n  function_removed: breaking\n";
+        let error = parse_policy(missing, ConfigFormat::Yaml).unwrap_err();
+        assert!(error.to_string().contains("function_added"), "{error}");
     }
 
     #[test]

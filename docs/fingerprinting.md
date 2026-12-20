@@ -31,6 +31,32 @@ and preserves sequence-keyed collections, so:
 - reordering function parameters **does** change the fingerprint,
 - changing a type does change the fingerprint.
 
+### Documentation-insensitive fingerprints
+
+Documentation strings are part of the canonical interface by default, so a
+doc-only edit changes the interface fingerprint. Consumers that treat
+documentation as cosmetic can opt out with `CanonicalizeOptions`:
+
+```rust
+use observatory_interface::{CanonicalizeOptions, ContractInterface};
+
+let interface = ContractInterface::from_wasm(&wasm)?;
+let fingerprint = interface.fingerprint_with(CanonicalizeOptions::ignoring_docs())?;
+```
+
+`CanonicalizeOptions::ignoring_docs()` clears `doc` strings from functions,
+parameters, structs, fields, unions, cases, enums, error enums, and events
+before serializing or hashing. `canonicalize_with` mutates the interface the
+same way; `canonical_json_with` and `fingerprint_with` work on a copy. The
+default (`CanonicalizeOptions::standard()`, and the existing `canonicalize`,
+`canonical_json`, and `fingerprint` methods) keeps documentation included and
+produces the same digests as before.
+
+Trade-off: an ignoring-docs fingerprint deliberately does not cover public
+documentation. A change that only edits documentation will not be detected by
+the digest, which is the intent for consumers that ignore docs, but it also
+means the fingerprint cannot be used to audit documentation changes.
+
 Known-value test vectors pin the digest of representative interfaces to detect
 accidental format changes. The vectors in
 `crates/observatory-interface/src/lib.rs` cover primitives, composite types,
