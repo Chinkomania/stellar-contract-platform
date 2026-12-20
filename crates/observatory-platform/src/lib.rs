@@ -43,5 +43,6 @@ pub use webhook::{
 };
 pub use webhook_delivery::{
     deliver, sign, verify, Clock, DeliveryOutcome, DeliveryStatus, HttpTransport, Sleeper,
-    SystemClock, ThreadSleeper, WebhookConfig, WebhookRegistration, WebhookTransport,
+    SystemClock, ThreadSleeper, WebhookConfig, WebhookRegistration, WebhookResponse,
+    WebhookTransport, MAX_RETRY_AFTER_SECS,
 };

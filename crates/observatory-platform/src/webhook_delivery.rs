@@ -134,6 +134,12 @@ pub struct DeliveryAttempt {
     /// When the next attempt is scheduled, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_retry_at_secs: Option<u64>,
+    /// Delay scheduled after this attempt, in milliseconds, when it will retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<u64>,
+    /// Bounded `Retry-After` delay honored for this attempt, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 /// The full, bounded record of one delivery.
@@ -157,6 +163,18 @@ pub struct DeliveryOutcome {
     pub last_error: Option<String>,
 }
 
+/// Maximum accepted `Retry-After` delta-seconds.
+pub const MAX_RETRY_AFTER_SECS: u64 = 3_600;
+
+/// Result of one HTTP POST, including an optional parsed `Retry-After`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Parsed `Retry-After` delta-seconds, when present and bounded.
+    pub retry_after: Option<Duration>,
+}
+
 /// A transport that performs one HTTP POST.
 pub trait WebhookTransport {
     /// POST `body` to `url` with `headers`, returning the HTTP status.
@@ -167,6 +185,24 @@ pub trait WebhookTransport {
         body: &[u8],
         timeout: Duration,
     ) -> std::result::Result<u16, String>;
+
+    /// POST `body` and return the status plus an optional `Retry-After` hint.
+    ///
+    /// Transports that do not inspect response headers can keep implementing
+    /// only [`WebhookTransport::post`]; this default wraps it.
+    fn post_response(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<WebhookResponse, String> {
+        self.post(url, headers, body, timeout)
+            .map(|status| WebhookResponse {
+                status,
+                retry_after: None,
+            })
+    }
 }
 
 /// Source of wall-clock time, injected so tests are deterministic.
@@ -330,13 +366,13 @@ where
             (SIGNATURE_HEADER.to_string(), format!("sha256={signature}")),
         ];
 
-        let outcome = transport.post(&registration.url, &headers, payload, config.timeout);
-        let (status, error) = match outcome {
-            Ok(status) => (Some(status), None),
-            Err(error) => (None, Some(error)),
+        let outcome = transport.post_response(&registration.url, &headers, payload, config.timeout);
+        let (status, error, retry_after) = match outcome {
+            Ok(response) => (Some(response.status), None, response.retry_after),
+            Err(error) => (None, Some(error), None),
         };
-        last_status = status.or(last_status);
-        last_error = error.clone().or(last_error);
+        last_status = status;
+        last_error = error.clone();
 
         let retryable = match status {
             Some(status) => status == 408 || status == 429 || (500..600).contains(&status),
@@ -350,6 +386,8 @@ where
                 status,
                 error,
                 next_retry_at_secs: None,
+                backoff_ms: None,
+                retry_after_secs: None,
             });
             return Ok(DeliveryOutcome {
                 delivery_id,
@@ -366,7 +404,10 @@ where
             });
         }
 
-        let backoff = backoff_for(config, attempt);
+        // Respect Retry-After only when it is safely parseable and within the
+        // configured backoff bound; otherwise fall back to exponential backoff.
+        let accepted_retry_after = retry_after.filter(|delay| *delay <= config.max_backoff);
+        let backoff = accepted_retry_after.unwrap_or_else(|| backoff_for(config, attempt));
         let next_retry_at = timestamp.saturating_add(backoff.as_secs().max(1));
         attempts.push(DeliveryAttempt {
             attempt,
@@ -374,6 +415,8 @@ where
             status,
             error,
             next_retry_at_secs: Some(next_retry_at),
+            backoff_ms: Some(backoff.as_millis().min(u128::from(u64::MAX)) as u64),
+            retry_after_secs: accepted_retry_after.map(|delay| delay.as_secs()),
         });
         sleeper.sleep(backoff);
     }
@@ -444,6 +487,17 @@ impl WebhookTransport for HttpTransport {
         body: &[u8],
         timeout: Duration,
     ) -> std::result::Result<u16, String> {
+        self.post_response(url, headers, body, timeout)
+            .map(|response| response.status)
+    }
+
+    fn post_response(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<WebhookResponse, String> {
         let (authority, path) = parse_http_url(url)?;
         let (host, port) = split_authority(&authority)?;
         if !self.allow_insecure_http && !is_loopback(&host) {
@@ -489,8 +543,40 @@ impl WebhookTransport for HttpTransport {
         reader
             .read_line(&mut status_line)
             .map_err(|error| format!("cannot read webhook response: {error}"))?;
-        parse_status(&status_line).ok_or_else(|| "invalid webhook response status line".to_string())
+        let status = parse_status(&status_line)
+            .ok_or_else(|| "invalid webhook response status line".to_string())?;
+        let mut retry_after = None;
+        for _ in 0..64 {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| format!("cannot read webhook response headers: {error}"))?;
+            if read == 0 || line.trim_end().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("retry-after") {
+                    retry_after = parse_retry_after(value);
+                }
+            }
+        }
+        Ok(WebhookResponse {
+            status,
+            retry_after,
+        })
     }
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let seconds: u64 = trimmed.parse().ok()?;
+    if seconds > MAX_RETRY_AFTER_SECS {
+        return None;
+    }
+    Some(Duration::from_secs(seconds))
 }
 
 fn parse_http_url(url: &str) -> std::result::Result<(String, String), String> {
@@ -870,5 +956,267 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.attempts[0].next_retry_at_secs, Some(105));
         receiver.join().unwrap();
+    }
+
+    enum ScriptStep {
+        Status(u16),
+        StatusWithRetryAfter(u16, u64),
+        TransportError(&'static str),
+    }
+
+    #[derive(Default)]
+    struct ScriptedTransport {
+        steps: Mutex<std::collections::VecDeque<ScriptStep>>,
+        requests: Mutex<Vec<Captured>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(steps: Vec<ScriptStep>) -> Self {
+            ScriptedTransport {
+                steps: Mutex::new(steps.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, headers: &[(String, String)], body: &[u8]) {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                .collect();
+            self.requests.lock().unwrap().push(Captured {
+                headers,
+                body: body.to_vec(),
+            });
+        }
+    }
+
+    impl WebhookTransport for ScriptedTransport {
+        fn post(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+            timeout: Duration,
+        ) -> std::result::Result<u16, String> {
+            self.post_response(url, headers, body, timeout)
+                .map(|response| response.status)
+        }
+
+        fn post_response(
+            &self,
+            _url: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+            _timeout: Duration,
+        ) -> std::result::Result<WebhookResponse, String> {
+            self.record(headers, body);
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted transport ran out of steps");
+            match step {
+                ScriptStep::Status(status) => Ok(WebhookResponse {
+                    status,
+                    retry_after: None,
+                }),
+                ScriptStep::StatusWithRetryAfter(status, secs) => Ok(WebhookResponse {
+                    status,
+                    retry_after: Some(Duration::from_secs(secs)),
+                }),
+                ScriptStep::TransportError(message) => Err(message.to_string()),
+            }
+        }
+    }
+
+    fn scripted_registration() -> WebhookRegistration {
+        WebhookRegistration {
+            id: "wh_scripted".to_string(),
+            url: "http://127.0.0.1/hook".to_string(),
+            secret: "secret".to_string(),
+        }
+    }
+
+    #[test]
+    fn scripted_transport_retries_retryable_outcomes_and_honors_bounded_retry_after() {
+        let transport = ScriptedTransport::new(vec![
+            ScriptStep::Status(503),
+            ScriptStep::TransportError("connection reset"),
+            ScriptStep::StatusWithRetryAfter(429, 2),
+            ScriptStep::Status(500),
+            ScriptStep::Status(204),
+        ]);
+        let config = WebhookConfig {
+            max_attempts: 5,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_secs(5),
+            timeout: Duration::from_secs(1),
+        };
+        let sleeper = RecordingSleeper::default();
+        let outcome = deliver(
+            &scripted_registration(),
+            "scan.completed",
+            b"{\"scan\":2}",
+            &config,
+            &transport,
+            &FixedClock(1_700_000_000),
+            &sleeper,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, DeliveryStatus::Delivered);
+        assert_eq!(outcome.attempts.len(), 5);
+        assert_eq!(outcome.attempts[0].status, Some(503));
+        assert_eq!(outcome.attempts[1].status, None);
+        assert_eq!(
+            outcome.attempts[1].error.as_deref(),
+            Some("connection reset")
+        );
+        assert_eq!(outcome.attempts[2].status, Some(429));
+        assert_eq!(outcome.attempts[2].retry_after_secs, Some(2));
+        assert_eq!(outcome.attempts[3].status, Some(500));
+        assert_eq!(outcome.attempts[4].status, Some(204));
+        assert_eq!(outcome.last_status, Some(204));
+        assert_eq!(outcome.last_error, None);
+        assert_eq!(
+            *sleeper.delays.lock().unwrap(),
+            vec![
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+                Duration::from_millis(80),
+            ]
+        );
+        assert_eq!(
+            outcome.attempts[2].next_retry_at_secs,
+            Some(1_700_000_000 + 2)
+        );
+        for attempt in &outcome.attempts[..4] {
+            assert!(attempt.next_retry_at_secs.is_some());
+            assert!(attempt.backoff_ms.is_some());
+        }
+        assert!(outcome.attempts[4].next_retry_at_secs.is_none());
+
+        let captured = transport.requests.lock().unwrap();
+        assert_eq!(captured.len(), 5);
+        let delivery_id = captured[0].headers.get(DELIVERY_ID_HEADER).unwrap();
+        for request in captured.iter() {
+            assert_eq!(
+                request.headers.get(DELIVERY_ID_HEADER).unwrap(),
+                delivery_id
+            );
+            let timestamp: u64 = request
+                .headers
+                .get(TIMESTAMP_HEADER)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let signature = request.headers.get(SIGNATURE_HEADER).unwrap();
+            assert!(verify("secret", timestamp, &request.body, signature));
+        }
+    }
+
+    #[test]
+    fn oversized_and_unparseable_retry_after_are_ignored() {
+        assert_eq!(parse_retry_after(" 120 "), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(
+            parse_retry_after(&(MAX_RETRY_AFTER_SECS + 1).to_string()),
+            None
+        );
+
+        let transport = ScriptedTransport::new(vec![
+            ScriptStep::StatusWithRetryAfter(503, 999),
+            ScriptStep::Status(200),
+        ]);
+        let config = WebhookConfig {
+            max_attempts: 2,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(50),
+            timeout: Duration::from_secs(1),
+        };
+        let sleeper = RecordingSleeper::default();
+        let outcome = deliver(
+            &scripted_registration(),
+            "event",
+            b"{}",
+            &config,
+            &transport,
+            &FixedClock(10),
+            &sleeper,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, DeliveryStatus::Delivered);
+        assert_eq!(outcome.attempts[0].retry_after_secs, None);
+        assert_eq!(
+            *sleeper.delays.lock().unwrap(),
+            vec![Duration::from_millis(10)]
+        );
+    }
+
+    #[test]
+    fn scripted_permanent_failures_stop_immediately() {
+        for status in [400, 401, 403, 404, 422] {
+            let transport = ScriptedTransport::new(vec![ScriptStep::Status(status)]);
+            let sleeper = RecordingSleeper::default();
+            let config = WebhookConfig {
+                max_attempts: 5,
+                ..WebhookConfig::default()
+            };
+            let outcome = deliver(
+                &scripted_registration(),
+                "event",
+                b"{}",
+                &config,
+                &transport,
+                &FixedClock(10),
+                &sleeper,
+            )
+            .unwrap();
+            assert_eq!(outcome.status, DeliveryStatus::Failed);
+            assert_eq!(outcome.attempts.len(), 1);
+            assert_eq!(outcome.attempts[0].status, Some(status));
+            assert!(sleeper.delays.lock().unwrap().is_empty());
+            assert_eq!(transport.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn transport_errors_exhaust_retries_and_report_every_attempt() {
+        let transport = ScriptedTransport::new(vec![
+            ScriptStep::TransportError("timeout one"),
+            ScriptStep::TransportError("timeout two"),
+        ]);
+        let sleeper = RecordingSleeper::default();
+        let config = WebhookConfig {
+            max_attempts: 2,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+            timeout: Duration::from_secs(1),
+        };
+        let outcome = deliver(
+            &scripted_registration(),
+            "event",
+            b"{}",
+            &config,
+            &transport,
+            &FixedClock(10),
+            &sleeper,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, DeliveryStatus::Failed);
+        assert_eq!(outcome.attempts.len(), 2);
+        assert_eq!(outcome.last_status, None);
+        assert_eq!(outcome.last_error.as_deref(), Some("timeout two"));
+        assert_eq!(outcome.attempts[0].error.as_deref(), Some("timeout one"));
+        assert_eq!(outcome.attempts[1].error.as_deref(), Some("timeout two"));
+        assert_eq!(
+            *sleeper.delays.lock().unwrap(),
+            vec![Duration::from_millis(1)]
+        );
     }
 }

@@ -89,6 +89,45 @@ pub fn document() -> Value {
                         "next_cursor": { "type": ["string", "null"] }
                     }
                 },
+                "Principal": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["key_id", "label", "role", "scopes", "granted_permissions"],
+                    "properties": {
+                        "key_id": { "type": "string" },
+                        "label": { "type": ["string", "null"] },
+                        "role": {
+                            "type": "string",
+                            "enum": ["viewer", "developer", "maintainer", "admin"]
+                        },
+                        "scopes": {
+                            "type": ["array", "null"],
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "read_health",
+                                    "read_version",
+                                    "run_analysis",
+                                    "manage_webhooks",
+                                    "manage_keys"
+                                ]
+                            }
+                        },
+                        "granted_permissions": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "read_health",
+                                    "read_version",
+                                    "run_analysis",
+                                    "manage_webhooks",
+                                    "manage_keys"
+                                ]
+                            }
+                        }
+                    }
+                },
                 "InspectRequest": {
                     "type": "object",
                     "additionalProperties": false,
@@ -271,6 +310,14 @@ fn operation_for(method: &str, path: &str) -> Value {
     if !public {
         operation["security"] = json!([{ "ApiKey": [] }, { "Bearer": [] }]);
     }
+    if path == "/api/v1/me" {
+        operation["description"] = json!(
+            "Metadata for the authenticated API key, including its role, optional scopes, \
+             and effective granted permissions. Never returns hashes or key material."
+        );
+        operation["responses"]["200"]["content"]["application/json"]["schema"] =
+            json!({ "$ref": "#/components/schemas/Principal" });
+    }
     if path == METRICS_PATH {
         operation["description"] = json!(
             "Aggregate request counters grouped by normalized route and status. \
@@ -377,6 +424,7 @@ fn summary_for(path: &str) -> &'static str {
         "/api/v1/health" => "Liveness probe",
         "/api/v1/readiness" => "Readiness probe",
         "/api/v1/version" => "Version information",
+        "/api/v1/me" => "Current authenticated principal",
         METRICS_PATH => "Aggregate request metrics",
         ERRORS_PATH => "Machine-readable error catalog",
         "/api/v1/contracts/inspect" => "Inspect a WASM artifact",
@@ -477,6 +525,22 @@ mod tests {
             compatibility["properties"]["policy"]["enum"],
             json!(["strict", "lenient"])
         );
+    }
+
+    #[test]
+    fn me_endpoint_is_authenticated_and_returns_principal_schema() {
+        let document = document();
+        let me = &document["paths"]["/api/v1/me"]["get"];
+        assert!(me.get("security").is_some());
+        let schema = &me["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["$ref"], json!("#/components/schemas/Principal"));
+        let component = &document["components"]["schemas"]["Principal"];
+        assert_eq!(component["additionalProperties"], json!(false));
+        for field in ["key_id", "role", "scopes", "granted_permissions"] {
+            assert!(component["properties"].get(field).is_some());
+        }
+        assert!(component["properties"].get("hash").is_none());
+        assert!(component["properties"].get("plaintext").is_none());
     }
 
     #[test]

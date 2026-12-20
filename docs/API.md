@@ -56,8 +56,9 @@ Roles are hierarchical. Each endpoint requires a permission.
 | `admin` | maintainer + `manage_keys` |
 
 Analysis endpoints require `run_analysis`. `GET /health`, `/readiness`,
-`/version`, and `/metrics` are public. Metrics expose only aggregate counters,
-never endpoints, keys, or payloads.
+`/version`, and `/metrics` are public. `GET /api/v1/me` requires any valid key
+and returns the caller's principal metadata. Metrics expose only aggregate
+counters, never endpoints, keys, or payloads.
 
 A key may optionally carry `scopes`: a subset of its role's permissions. An
 absent scope list grants the full role, so existing keys are unchanged. A scoped
@@ -193,6 +194,15 @@ The response (`201`) contains the plaintext exactly once; listing never returns 
 Lists key metadata (id, role, label, revocation state) as a paginated
 [`Page`](#pagination). Requires `manage_keys`. Hashes, secrets, and plaintext
 are never included.
+
+### `GET /api/v1/me` (authenticated)
+
+Returns the authenticated caller's key metadata: `key_id`, `label`, `role`,
+optional `scopes`, and `granted_permissions` derived from the role/scopes
+intersection. Hashes, plaintext keys, and key prefixes are never returned.
+Available to every valid role (viewer, developer, maintainer, admin). Missing,
+invalid, or revoked keys receive `401 unauthorized`. The response is a
+`principal` report envelope under `data`.
 
 ### `DELETE /api/v1/keys/{id}` (admin)
 Revokes a key. Requires `manage_keys`. Revocation takes effect immediately; the

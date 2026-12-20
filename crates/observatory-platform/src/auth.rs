@@ -11,7 +11,7 @@ use observatory_core::hash::sha256_hex;
 use observatory_core::{ObservatoryError, Result};
 use serde::Serialize;
 
-use crate::rbac::{Permission, Role};
+use crate::rbac::{authorize_with_scopes, Permission, Role};
 
 /// Prefix identifying an Observatory API key.
 pub const KEY_PREFIX: &str = "sco";
@@ -45,6 +45,24 @@ pub struct Principal {
     /// Optional subset of the role's permissions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<Permission>>,
+}
+
+impl Principal {
+    /// The permissions this principal can actually exercise.
+    ///
+    /// Scopes narrow the role, so the result is the intersection of the role's
+    /// permissions and the optional scope list, derived from
+    /// [`crate::rbac::authorize_with_scopes`].
+    #[must_use]
+    pub fn granted_permissions(&self) -> Vec<Permission> {
+        Permission::ALL
+            .iter()
+            .copied()
+            .filter(|permission| {
+                authorize_with_scopes(self.role, self.scopes.as_deref(), *permission)
+            })
+            .collect()
+    }
 }
 
 /// A pluggable API-key store.

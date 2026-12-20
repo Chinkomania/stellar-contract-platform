@@ -46,10 +46,14 @@ Inspects a WASM artifact: size, version, artifact SHA-256, type/function/table/
 global counts, memories, imports, exports, custom sections, and code size. With
 `--security`, runs bounded heuristics.
 
-`--baseline <FILE>` (requires `--security`) hides findings listed in a
-suppression file and reports the count separately; see
-[security.md](security.md#baseline-suppressions). The file may be JSON, YAML, or
-TOML.
+`--baseline <FILE>` (requires `--security`) accepts either a suppression file
+(JSON, YAML, or TOML) or a JSON baseline comparison derived from an existing
+audit report. Suppression files hide matched findings, report the count
+separately, and add a `suppression_summary` with unmatched and near-expiry
+entries; comparison baselines report only new findings while keeping existing
+findings in `baselined_findings` and stale entries in `removed_findings`. See
+[security.md](security.md#baseline-suppressions) and
+[security.md](security.md#baseline-comparison).
 
 `--dump-section <NAME>` prints the named custom section payload as lowercase
 hex. The dump is bounded at 64 KiB: a larger payload is rejected with an error

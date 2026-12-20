@@ -131,6 +131,65 @@
         },
         "interface": { "type": ["object", "null"] },
         "audit": { "type": ["object", "null"] },
+        "suppression_summary": {
+          "type": ["object", "null"],
+          "description": "Additive diagnostic summary when a suppression baseline is applied; omits suppression reasons.",
+          "additionalProperties": false,
+          "required": [
+            "total_entries",
+            "matched_entries",
+            "suppressed_findings",
+            "entries",
+            "unmatched_entries",
+            "expiring_soon",
+            "expiry_warning_days"
+          ],
+          "properties": {
+            "total_entries": { "type": "integer", "minimum": 0 },
+            "matched_entries": { "type": "integer", "minimum": 0 },
+            "suppressed_findings": { "type": "integer", "minimum": 0 },
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["rule", "matched_findings"],
+                "properties": {
+                  "rule": { "type": "string" },
+                  "path": { "type": ["string", "null"] },
+                  "matched_findings": { "type": "integer", "minimum": 0 }
+                }
+              }
+            },
+            "unmatched_entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["rule"],
+                "properties": {
+                  "rule": { "type": "string" },
+                  "path": { "type": ["string", "null"] }
+                }
+              }
+            },
+            "expiring_soon": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["rule", "expires", "days_remaining"],
+                "properties": {
+                  "rule": { "type": "string" },
+                  "path": { "type": ["string", "null"] },
+                  "expires": { "type": "string" },
+                  "days_remaining": { "type": "integer", "minimum": 0 }
+                }
+              }
+            },
+            "expiry_warning_days": { "type": "integer", "minimum": 0 }
+          }
+        },
         "section": {
           "type": "object",
           "description": "Present only with --dump-section; bounded hex of the named custom section.",

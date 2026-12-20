@@ -29,6 +29,7 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/health"),
     ("GET", "/api/v1/readiness"),
     ("GET", "/api/v1/version"),
+    ("GET", "/api/v1/me"),
     ("GET", METRICS_PATH),
     ("GET", ERRORS_PATH),
     ("POST", "/api/v1/contracts/inspect"),
