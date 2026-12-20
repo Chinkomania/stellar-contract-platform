@@ -488,6 +488,20 @@ rate-limit reset or an upstream RPC failure). Client errors such as
 `bad_request` are not retryable without changing the request. The catalog also
 appears in the OpenAPI document `GET /api/v1/errors` operation.
 
+### Adding an error code
+
+When adding a new API error code, update all of the following in the same change
+so callers never see an unknown or inconsistently named code:
+
+1. Add the entry to `ERROR_CATALOG` in `crates/observatory-api/src/errors.rs`
+   (code, HTTP status, description, retryability).
+2. Add the variant to `ApiErrorCode` in `crates/observatory-client/src/lib.rs`,
+   and map it in both `from_code` and `as_str` so it round-trips.
+3. Add the code to `API_ERROR_CODES` in `sdks/typescript/src/errors.ts`; the
+   exported `ApiErrorCode` type is derived from that array.
+4. Run `cargo test -p observatory-api --test error_code_parity`. The parity
+   test compares the catalog against both SDK code lists and fails on drift.
+
 ## OpenAPI synchronization
 
 `observatory-api::openapi::document()` is generated from the single route table
