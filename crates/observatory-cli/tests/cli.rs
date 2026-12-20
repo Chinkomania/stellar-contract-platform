@@ -2466,3 +2466,137 @@ fn verify_batch_junit_outputs_xml_and_rejects_other_commands() {
             "JUnit output is only available for `verify batch`",
         ));
 }
+
+#[test]
+fn output_writes_json_sarif_and_human_reports_atomically() {
+    let directory = tempfile::tempdir().unwrap();
+    let json_path = directory.path().join("doctor.json");
+    let human_path = directory.path().join("doctor.txt");
+    let sarif_path = directory.path().join("inspect.sarif");
+
+    let expected_json = binary().args(["doctor", "--json"]).output().unwrap();
+    assert!(expected_json.status.success());
+    let output = binary()
+        .args([
+            "doctor",
+            "--json",
+            "--output",
+            json_path.to_str().unwrap(),
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("running `doctor`"));
+    assert_eq!(std::fs::read(&json_path).unwrap(), expected_json.stdout);
+    let document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+    assert_eq!(document["kind"], "doctor");
+
+    let expected_human = binary().args(["doctor"]).output().unwrap();
+    assert!(expected_human.status.success());
+    let output = binary()
+        .args(["doctor", "--output", human_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    assert_eq!(std::fs::read(&human_path).unwrap(), expected_human.stdout);
+
+    let wasm = write_temp(&minimal_module(), ".wasm");
+    let wasm_path = wasm.path().to_str().unwrap().to_string();
+    let expected_sarif = binary()
+        .args(["inspect", &wasm_path, "--security", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert!(expected_sarif.status.success());
+    let output = binary()
+        .args([
+            "inspect",
+            &wasm_path,
+            "--security",
+            "--format",
+            "sarif",
+            "--output",
+            sarif_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    let sarif = std::fs::read_to_string(&sarif_path).unwrap();
+    assert_eq!(sarif.as_bytes(), expected_sarif.stdout.as_slice());
+    let sarif_document: serde_json::Value = serde_json::from_str(&sarif).unwrap();
+    assert_eq!(sarif_document["version"], "2.1.0");
+
+    let leftovers = std::fs::read_dir(directory.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "temporary files must be cleaned up");
+}
+
+#[test]
+fn output_keeps_existing_target_on_failure_and_leaves_stdout_empty() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("report.json");
+    std::fs::write(&target, b"existing report").unwrap();
+
+    let output = binary()
+        .args([
+            "inspect",
+            "definitely-missing.wasm",
+            "--json",
+            "--output",
+            target.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("\"kind\":\"error\""), "{stderr}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing report");
+
+    let leftovers = std::fs::read_dir(directory.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0, "temporary files must be cleaned up");
+}
+
+#[test]
+fn output_rejects_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = binary()
+        .args([
+            "doctor",
+            "--json",
+            "--output",
+            directory.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is a directory"), "{stderr}");
+    assert!(directory.path().is_dir());
+
+    let missing_parent = directory.path().join("missing").join("report.json");
+    let output = binary()
+        .args([
+            "doctor",
+            "--json",
+            "--output",
+            missing_parent.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert!(!missing_parent.exists());
+}
