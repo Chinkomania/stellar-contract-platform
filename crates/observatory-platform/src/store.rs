@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{ApiKeyRecord, ApiKeyStore, KeyStore, Principal};
 use crate::rbac::{Permission, Role};
+use crate::security_events::AuthFailureReason;
 
 /// On-disk format version.
 pub const STORE_VERSION: u32 = 1;
@@ -227,6 +228,13 @@ impl KeyStore for FileKeyStore {
 
     fn authenticate(&self, provided: &str) -> Option<Principal> {
         self.inner.authenticate(provided)
+    }
+
+    fn authenticate_detailed(
+        &self,
+        provided: &str,
+    ) -> std::result::Result<Principal, AuthFailureReason> {
+        self.inner.authenticate_detailed(provided)
     }
 
     fn list(&self) -> Vec<ApiKeyRecord> {

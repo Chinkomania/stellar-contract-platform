@@ -530,6 +530,19 @@ impl PlatformConfig {
         Ok(config)
     }
 
+    /// The per-route limit override for `path`, if one is configured.
+    #[must_use]
+    pub fn route_limit_for(&self, path: &str) -> Option<RateLimitConfig> {
+        let path = normalize_api_route_key(path);
+        if let Some(limit) = self.route_limits.get(&path) {
+            return Some(*limit);
+        }
+        self.route_limits
+            .iter()
+            .find(|(pattern, _)| api_route_matches(pattern, &path))
+            .map(|(_, limit)| *limit)
+    }
+
     /// The effective limit for path.
     ///
     /// Exact-path overrides win, then matching `{param}` route patterns;
@@ -537,15 +550,7 @@ impl PlatformConfig {
     /// `/api/v1/...` form so documented key forms enforce the same limit.
     #[must_use]
     pub fn rate_limit_for(&self, path: &str) -> RateLimitConfig {
-        let path = normalize_api_route_key(path);
-        if let Some(limit) = self.route_limits.get(&path) {
-            return *limit;
-        }
-        self.route_limits
-            .iter()
-            .find(|(pattern, _)| api_route_matches(pattern, &path))
-            .map(|(_, limit)| *limit)
-            .unwrap_or(self.rate_limit)
+        self.route_limit_for(path).unwrap_or(self.rate_limit)
     }
 }
 

@@ -12,6 +12,7 @@ use observatory_core::{ObservatoryError, Result};
 use serde::Serialize;
 
 use crate::rbac::{Permission, Role};
+use crate::security_events::AuthFailureReason;
 
 /// Prefix identifying an Observatory API key.
 pub const KEY_PREFIX: &str = "sco";
@@ -75,6 +76,18 @@ pub trait KeyStore: Send + Sync {
     fn set_role(&mut self, id: &str, role: Role) -> bool;
     /// Authenticate a presented key.
     fn authenticate(&self, provided: &str) -> Option<Principal>;
+    /// Authenticate a presented key, classifying failures by fixed reason.
+    ///
+    /// The default implementation maps any failure to
+    /// [`AuthFailureReason::InvalidSecret`]; stores that can distinguish
+    /// failures should override it. Reasons never carry credential material.
+    fn authenticate_detailed(
+        &self,
+        provided: &str,
+    ) -> std::result::Result<Principal, AuthFailureReason> {
+        self.authenticate(provided)
+            .ok_or(AuthFailureReason::InvalidSecret)
+    }
     /// List key metadata, sorted by id. Records never serialize the hash.
     fn list(&self) -> Vec<ApiKeyRecord>;
     /// Number of stored keys.
@@ -237,20 +250,37 @@ impl ApiKeyStore {
     /// Authenticate a presented key, returning the principal on success.
     #[must_use]
     pub fn authenticate(&self, provided: &str) -> Option<Principal> {
+        self.authenticate_detailed(provided).ok()
+    }
+
+    /// Authenticate a presented key, classifying failures by fixed reason.
+    ///
+    /// The classification only ever returns a fixed [`AuthFailureReason`]; the
+    /// presented value is never stored or echoed in the reason.
+    pub fn authenticate_detailed(
+        &self,
+        provided: &str,
+    ) -> std::result::Result<Principal, AuthFailureReason> {
         let mut parts = provided.trim().splitn(3, '_');
-        if parts.next()? != KEY_PREFIX {
-            return None;
+        if parts.next() != Some(KEY_PREFIX) {
+            return Err(AuthFailureReason::MalformedKey);
         }
-        let id = parts.next()?;
-        let secret = parts.next()?;
-        let record = self.keys.get(id)?;
+        let id = parts
+            .next()
+            .filter(|id| !id.is_empty())
+            .ok_or(AuthFailureReason::MalformedKey)?;
+        let secret = parts
+            .next()
+            .filter(|secret| !secret.is_empty())
+            .ok_or(AuthFailureReason::MalformedKey)?;
+        let record = self.keys.get(id).ok_or(AuthFailureReason::UnknownKey)?;
         if record.revoked {
-            return None;
+            return Err(AuthFailureReason::RevokedKey);
         }
         if sha256_hex(secret.as_bytes()) != record.hash {
-            return None;
+            return Err(AuthFailureReason::InvalidSecret);
         }
-        Some(Principal {
+        Ok(Principal {
             key_id: record.id.clone(),
             role: record.role,
             scopes: record.scopes.clone(),
@@ -293,6 +323,13 @@ impl KeyStore for ApiKeyStore {
         ApiKeyStore::authenticate(self, provided)
     }
 
+    fn authenticate_detailed(
+        &self,
+        provided: &str,
+    ) -> std::result::Result<Principal, AuthFailureReason> {
+        ApiKeyStore::authenticate_detailed(self, provided)
+    }
+
     fn list(&self) -> Vec<ApiKeyRecord> {
         ApiKeyStore::list(self)
     }
@@ -324,6 +361,43 @@ mod tests {
         assert!(store.authenticate("nope").is_none());
         let forged = format!("sco_{}_00", record.id);
         assert!(store.authenticate(&forged).is_none());
+    }
+
+    #[test]
+    fn detailed_authentication_classifies_failures_without_echoing_input() {
+        let mut store = ApiKeyStore::new();
+        let (plaintext, record) = store.generate(Role::Viewer, "x", None).unwrap();
+        assert_eq!(
+            store.authenticate_detailed("nope").unwrap_err(),
+            AuthFailureReason::MalformedKey
+        );
+        assert_eq!(
+            store
+                .authenticate_detailed("sco_missing_supersecret")
+                .unwrap_err(),
+            AuthFailureReason::UnknownKey
+        );
+        let forged = format!("sco_{}_topsecretvalue", record.id);
+        assert_eq!(
+            store.authenticate_detailed(&forged).unwrap_err(),
+            AuthFailureReason::InvalidSecret
+        );
+        assert!(store.revoke(&record.id));
+        assert_eq!(
+            store.authenticate_detailed(&plaintext).unwrap_err(),
+            AuthFailureReason::RevokedKey
+        );
+        for reason in [
+            AuthFailureReason::MalformedKey,
+            AuthFailureReason::UnknownKey,
+            AuthFailureReason::InvalidSecret,
+            AuthFailureReason::RevokedKey,
+        ] {
+            let label = reason.as_str();
+            assert!(!label.contains("supersecret"));
+            assert!(!label.contains("topsecretvalue"));
+            assert!(!label.contains(plaintext.as_str()));
+        }
     }
 
     #[test]
