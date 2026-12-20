@@ -93,6 +93,8 @@ Early but practical. The project focuses on contract intelligence, compatibility
 
 - [Why Observatory](docs/WHY_OBSERVATORY.md)
 - [Architecture](docs/architecture.md)
+- [Threat model](docs/threat-model.md)
+- [Security](docs/security.md)
 - [Interface schema versioning](docs/interface-schema-versioning.md)
 - [JSON report schema versioning](docs/schema-versioning.md)
 - [Interface diff](docs/interface-diff.md)

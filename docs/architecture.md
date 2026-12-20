@@ -191,6 +191,9 @@ Contract-intelligence engine (wasm/spec/interface/diff/compat/...)
 
 ## Platform security model
 
+See [threat-model.md](threat-model.md) for assets, trust boundaries, per-component
+STRIDE threats, and residual risks.
+
 - **No execution.** The API only calls the same bounded, non-executing
   inspection path as the CLI.
 - **Authentication.** Keys are random, stored only as SHA-256 hashes, and the
