@@ -63,6 +63,22 @@ composes the libraries; libraries never depend on the CLI.
 - Update the relevant document under `docs/` and `CHANGELOG.md` for
   user-visible changes.
 
+## Dependency updates
+
+Dependabot runs weekly and checks the Cargo workspace (`/`), the TypeScript SDK
+npm manifest (`/sdks/typescript`), and GitHub Actions workflows (`/`). Patch
+updates and minor updates are grouped separately per ecosystem; major updates
+are never grouped and open individual pull requests. GitHub security updates
+are also opened individually so they are not delayed behind larger upgrades and
+can be merged promptly.
+
+Open pull requests are capped per ecosystem (Cargo: 5, npm: 3, GitHub Actions:
+5). Dependabot commits use the repository's conventional prefixes (`chore` for
+Cargo and npm, `ci` for GitHub Actions). There is no auto-merge: review each
+pull request, confirm CI and the MSRV job pass, and merge it like any other
+change. Do not bypass the lockfile or MSRV policy described above when
+resolving an update.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/): `feat`, `fix`,
