@@ -16,6 +16,7 @@ pub mod policy;
 pub mod project;
 pub mod ratelimit;
 pub mod rbac;
+pub mod security_events;
 pub mod service;
 pub mod store;
 pub mod webhook;
@@ -35,6 +36,7 @@ pub use policy::{load_policy, parse_policy};
 pub use project::{process_env_overrides, ConfigFormat, ProjectConfig, ResolvedConfig};
 pub use ratelimit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 pub use rbac::{authorize, authorize_with_scopes, validate_scopes, Permission, Role};
+pub use security_events::{AuthFailureReason, RateLimitReason, SecurityEventCounters};
 pub use service::Observatory;
 pub use store::FileKeyStore;
 pub use webhook::{

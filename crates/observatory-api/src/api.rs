@@ -17,8 +17,8 @@ use observatory_core::{
 use observatory_output::report;
 use observatory_platform::{
     authorize_with_scopes, validate_scopes, ApiKeyRecord, ApiKeyStore, AuditEvent, AuditLog,
-    CompatibilityPolicy, JobQueue, KeyStore, Observatory, Permission, PlatformConfig, Principal,
-    RateLimiter, Role, WebhookEvent, WebhookStore,
+    AuthFailureReason, CompatibilityPolicy, JobQueue, KeyStore, Observatory, Permission,
+    PlatformConfig, Principal, RateLimitReason, RateLimiter, Role, WebhookEvent, WebhookStore,
 };
 use observatory_rpc::{Endpoint, MockTransport, RpcClient};
 use serde::Serialize;
@@ -399,7 +399,7 @@ impl Api {
             self.counter.fetch_add(1, Ordering::Relaxed) + 1
         );
         self.metrics.record_request();
-        let principal = self.principal(request, now_secs);
+        let (principal, auth_failure_reason) = self.authenticate_request(request, now_secs);
         let rate_key = principal
             .as_ref()
             .map(|principal| principal.key_id.clone())
@@ -408,6 +408,11 @@ impl Api {
         // starve cheap health checks for the same caller.
         let route_key = format!("{rate_key}|{}", request.path);
         let limit = self.config.rate_limit_for(&request.path);
+        let rate_limit_reason = if self.config.route_limit_for(&request.path).is_some() {
+            RateLimitReason::RouteLimit
+        } else {
+            RateLimitReason::DefaultLimit
+        };
         let decision = self.limiter.check_with(limit, &route_key, now_secs);
         let actor = principal.as_ref().map(|principal| principal.key_id.clone());
         let idempotency_owner = actor
@@ -485,6 +490,12 @@ impl Api {
         let analysis = response.status == 200
             && request.method == "POST"
             && request.path.starts_with("/api/v1/contracts/");
+        if let (401, Some(reason)) = (response.status, auth_failure_reason) {
+            self.metrics.record_auth_failure_reason(reason);
+        }
+        if response.status == 429 {
+            self.metrics.record_rate_limit_reason(rate_limit_reason);
+        }
         self.metrics.record_route_outcome(
             normalize_route(&request.path),
             response.status,
@@ -643,18 +654,25 @@ impl Api {
         headers
     }
 
-    fn principal(&self, request: &Request, now_secs: u64) -> Option<Principal> {
-        let provided = request
-            .header("x-api-key")
-            .map(str::to_string)
-            .or_else(|| {
-                request
-                    .header("authorization")
-                    .and_then(|value| value.strip_prefix("Bearer "))
-                    .map(str::to_string)
-            })?;
+    fn authenticate_request(
+        &self,
+        request: &Request,
+        now_secs: u64,
+    ) -> (Option<Principal>, Option<AuthFailureReason>) {
+        let provided = request.header("x-api-key").map(str::to_string).or_else(|| {
+            request
+                .header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::to_string)
+        });
+        let Some(provided) = provided else {
+            return (None, Some(AuthFailureReason::MissingCredentials));
+        };
         let keys = self.keys.read().expect("key store poisoned");
-        keys.authenticate_at(&provided, now_secs)
+        match keys.authenticate_detailed_at(&provided, now_secs) {
+            Ok(principal) => (Some(principal), None),
+            Err(reason) => (None, Some(reason)),
+        }
     }
 
     fn require(
@@ -1733,6 +1751,113 @@ mod tests {
             value["data"]["requests_by_route_status"]["/api/v1/health 429"],
             1
         );
+        assert_eq!(value["data"]["rate_limited_by_reason"]["default_limit"], 1);
+        assert_eq!(value["data"]["rate_limited_by_reason"]["route_limit"], 0);
+        assert_eq!(
+            value["data"]["rate_limited_by_reason"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn metrics_key_rate_limit_rejections_by_route_limit_reason() {
+        let mut route_limits = BTreeMap::new();
+        route_limits.insert(
+            "/api/v1/health".to_string(),
+            observatory_platform::RateLimitConfig {
+                limit: 1,
+                window_secs: 60,
+            },
+        );
+        let config = PlatformConfig {
+            require_auth: false,
+            route_limits,
+            ..PlatformConfig::default()
+        };
+        let api = Api::new(config);
+        assert_eq!(api.handle(&get("/api/v1/health"), "ip", 0).status, 200);
+        assert_eq!(api.handle(&get("/api/v1/health"), "ip", 0).status, 429);
+        let value = metrics_snapshot(&api);
+        assert_eq!(value["data"]["rate_limited_by_reason"]["route_limit"], 1);
+        assert_eq!(value["data"]["rate_limited_by_reason"]["default_limit"], 0);
+    }
+
+    #[test]
+    fn metrics_count_auth_failures_by_reason_without_secret_material() {
+        let (api, key) = api_with_developer();
+        let request = get("/api/v1/keys");
+
+        assert_eq!(api.handle(&request, "ip", 0).status, 401);
+
+        let mut malformed = request.clone();
+        malformed
+            .headers
+            .insert("x-api-key".to_string(), "not-a-key-supersecret".to_string());
+        assert_eq!(api.handle(&malformed, "ip", 0).status, 401);
+
+        let unknown = "sco_unknownid_supersecret";
+        let mut unknown_request = request.clone();
+        unknown_request
+            .headers
+            .insert("x-api-key".to_string(), unknown.to_string());
+        assert_eq!(api.handle(&unknown_request, "ip", 0).status, 401);
+
+        let key_id = key.split('_').nth(1).unwrap();
+        let forged = format!("sco_{key_id}_supersecretforged");
+        let mut invalid = request.clone();
+        invalid
+            .headers
+            .insert("x-api-key".to_string(), forged.clone());
+        assert_eq!(api.handle(&invalid, "ip", 0).status, 401);
+
+        let revoked_key = api.generate_key(Role::Developer, "revoked").unwrap();
+        let revoked_id = revoked_key.split('_').nth(1).unwrap();
+        assert!(api.revoke_key(revoked_id));
+        let mut revoked = request.clone();
+        revoked
+            .headers
+            .insert("x-api-key".to_string(), revoked_key.clone());
+        assert_eq!(api.handle(&revoked, "ip", 0).status, 401);
+
+        let value = metrics_snapshot(&api);
+        assert_eq!(value["data"]["auth_failures_total"], 5);
+        let by_reason = &value["data"]["auth_failures_by_reason"];
+        assert_eq!(by_reason["missing_credentials"], 1);
+        assert_eq!(by_reason["malformed_key"], 1);
+        assert_eq!(by_reason["unknown_key"], 1);
+        assert_eq!(by_reason["invalid_secret"], 1);
+        assert_eq!(by_reason["revoked_key"], 1);
+        assert_eq!(by_reason.as_object().unwrap().len(), 5);
+
+        let json = serde_json::to_string(&value).unwrap();
+        let mut prometheus_request = get(METRICS_PATH);
+        prometheus_request.method = "GET".to_string();
+        prometheus_request.query = Some("format=prometheus".to_string());
+        prometheus_request
+            .headers
+            .insert("accept".to_string(), "text/plain".to_string());
+        let text = String::from_utf8(api.handle(&prometheus_request, "ip", 0).body).unwrap();
+        assert!(text.contains(
+            "observatory_api_auth_failure_reasons_total{reason=\"missing_credentials\"} 1"
+        ));
+        assert!(text
+            .contains("observatory_api_auth_failure_reasons_total{reason=\"invalid_secret\"} 1"));
+        for secret in [
+            key.as_str(),
+            revoked_key.as_str(),
+            forged.as_str(),
+            unknown,
+            "supersecret",
+            "supersecretforged",
+            "not-a-key-supersecret",
+        ] {
+            assert!(!json.contains(secret), "json leaked {secret}");
+            assert!(!text.contains(secret), "prometheus leaked {secret}");
+        }
+        assert!(!text.contains("sco_"));
     }
 
     #[test]
