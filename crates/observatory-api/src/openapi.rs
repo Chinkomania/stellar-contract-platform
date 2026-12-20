@@ -62,6 +62,8 @@ pub fn document() -> Value {
                     "properties": {
                         "schema_version": { "type": "string" },
                         "kind": { "type": "string", "enum": ["error"] },
+                        "tool": { "type": "string" },
+                        "version": { "type": "string" },
                         "code": { "type": "string" },
                         "message": { "type": "string" }
                     }
@@ -140,6 +142,24 @@ pub fn document() -> Value {
                             "type": ["integer", "null"],
                             "minimum": 1,
                             "maximum": 1000
+                        }
+                    }
+                },
+                "VerifyRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["wasm_base64", "contract_id", "network", "endpoint"],
+                    "properties": {
+                        "wasm_base64": { "type": "string" },
+                        "contract_id": { "type": "string" },
+                        "network": {
+                            "type": "string",
+                            "enum": ["public", "mainnet", "testnet", "futurenet"]
+                        },
+                        "endpoint": { "type": "string" },
+                        "rpc_fixture": {
+                            "type": ["object", "null"],
+                            "description": "Offline RPC fixture (MockTransport JSON shape). Required in this build; no live requests are made."
                         }
                     }
                 },
@@ -326,6 +346,7 @@ fn request_schema_for(path: &str) -> Option<&'static str> {
         "/api/v1/contracts/diff" => Some("DiffRequest"),
         "/api/v1/contracts/compatibility" => Some("CompatibilityRequest"),
         "/api/v1/contracts/events" => Some("EventsRequest"),
+        "/api/v1/contracts/verify" => Some("VerifyRequest"),
         "/api/v1/jobs" => Some("CreateJobRequest"),
         "/api/v1/jobs/cancel" => Some("CancelJobRequest"),
         "/api/v1/keys" => Some("CreateKeyRequest"),
@@ -365,6 +386,7 @@ fn summary_for(path: &str) -> &'static str {
         "/api/v1/contracts/fingerprint" => "Compute fingerprints",
         "/api/v1/contracts/security" => "Run security heuristics",
         "/api/v1/contracts/events" => "Query contract events from a fixture",
+        "/api/v1/contracts/verify" => "Verify a local artifact against a deployment",
         "/api/v1/jobs" => "List, create, or read background jobs",
         "/api/v1/jobs/cancel" => "Cancel a queued job",
         "/api/v1/audit/events" => "Read the structured audit log",

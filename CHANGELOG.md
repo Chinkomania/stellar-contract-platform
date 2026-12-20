@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Output: CLI and API JSON envelopes include producer metadata (`tool`,
+  `version`, `schema_version`, `kind`), including error reports. The library
+  exposes `report_with_version` and `ErrorReport::from_error_with_version` for
+  deterministic callers, and `error.schema.json` documents the optional
+  `tool`/`version` fields. See `docs/schemas/README.md` (#297).
+- Events: `--from-ledger` and `--to-ledger` filter events by an inclusive ledger
+  range, validating that `from <= to` (exit code `2` otherwise). Events without
+  a ledger are excluded when either bound is set. See `docs/events.md` (#86).
+- Ecosystem: a documented GitLab CI example pipeline builds the CLI, runs
+  `inspect` (SARIF and JSON), `diff`, `compat --policy-file`, and
+  `verify artifact`, and retains JSON/SARIF artifacts. See
+  `docs/examples/README.md` (#289).
+- API: `POST /api/v1/contracts/verify` verifies a local artifact against a
+  fixture-backed deployment, returning `MATCH`, `MISMATCH`, or
+  `INSUFFICIENT_DATA` with reasons while rejecting invalid contract ids,
+  networks, and endpoints. Live RPC requests remain disabled. See `docs/API.md`
+  (#52).
 - Fuzzing: an `interface_diff` `cargo-fuzz` target that derives bounded pairs of
   contract interfaces from arbitrary bytes and exercises `observatory_diff::diff`
   plus `observatory_compat::assess` under strict and lenient policies, with a

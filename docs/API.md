@@ -239,6 +239,54 @@ Fixture-backed event query. Body:
 applied in the order contract, type, topic, then limit. `limit` defaults to 100
 and is bounded to 1000. Malformed fixtures return a structured `400`.
 
+### `POST /api/v1/contracts/verify`
+Verifies a local WASM artifact against the deployed executable hash using the
+same verification service as `verify artifact`. Requires `run_analysis`. Body:
+
+```json
+{
+  "wasm_base64": "...",
+  "contract_id": "C...",
+  "network": "testnet",
+  "endpoint": "https://soroban-testnet.stellar.org",
+  "rpc_fixture": { "getLedgerEntries": { "entries": [] } }
+}
+```
+
+`wasm_base64`, `contract_id`, `network`, and `endpoint` are required.
+`contract_id` must be a valid `C...` StrKey; invalid or non-contract StrKeys
+return `400` with code `invalid_input`. `network` is explicit and must be one
+of `public`/`mainnet`, `testnet`, or `futurenet`. `endpoint` is validated with
+the RPC endpoint rules (HTTPS, or HTTP for loopback only; no embedded
+credentials) even though no live request is made.
+
+The endpoint is fixture-only in this build and makes **no server-initiated
+requests**: `rpc_fixture` uses the offline `MockTransport` JSON shape (the same
+shape as the CLI `--rpc-fixture` file). Omitting `rpc_fixture` returns `422`
+with code `unsupported` until live RPC verification and SSRF protections are
+enabled. The response uses kind `verify`:
+
+```json
+{
+  "schema_version": "1.0",
+  "kind": "verify",
+  "tool": "stellar-contract-platform",
+  "version": "0.1.0",
+  "data": {
+    "status": "MATCH",
+    "contract_id": "C...",
+    "network": "testnet",
+    "local_wasm_hash": "aa",
+    "deployed_wasm_hash": "aa",
+    "detail": "local artifact hash matches the deployed executable hash"
+  }
+}
+```
+
+`status` is `MATCH`, `MISMATCH`, or `INSUFFICIENT_DATA`; `detail` is the
+human-readable reason. Malformed fixtures and invalid request fields return
+`400`; upstream fixture RPC failures return `502` with code `rpc`.
+
 ### `GET /api/v1/jobs` and `POST /api/v1/jobs`
 In-process background jobs for long-running work. Enqueue with:
 
@@ -358,13 +406,13 @@ Success:
 Error:
 
 ```json
-{ "schema_version": "1.0", "kind": "error", "code": "bad_request", "message": "..." }
+{ "schema_version": "1.0", "kind": "error", "tool": "stellar-contract-platform", "version": "0.1.0", "code": "bad_request", "message": "..." }
 ```
 
 RPC failures additionally include the typed kind and preserved raw code:
 
 ```json
-{ "schema_version": "1.0", "kind": "error", "code": "rpc", "message": "...", "rpc_kind": "method_not_found", "rpc_code": -32601 }
+{ "schema_version": "1.0", "kind": "error", "tool": "stellar-contract-platform", "version": "0.1.0", "code": "rpc", "message": "...", "rpc_kind": "method_not_found", "rpc_code": -32601 }
 ```
 
 See [`rpc-errors.md`](rpc-errors.md) for the full taxonomy.
@@ -421,7 +469,8 @@ specification cannot silently drift.
 
 Every `POST` route publishes a concrete request schema (`InspectRequest`,
 `WasmRequest`, `DiffRequest`, `CompatibilityRequest`, `EventsRequest`,
-`CreateJobRequest`, `CancelJobRequest`) instead of a generic object. Each schema
+`VerifyRequest`, `CreateJobRequest`, `CancelJobRequest`) instead of a generic
+object. Each schema
 is closed to unknown fields and declares its required inputs; tests assert the
 references and required fields stay in sync.
 
@@ -433,7 +482,8 @@ Typed Rust and TypeScript clients live under `crates/observatory-client` and
 ## Not included
 
 - Deployment/verification endpoints over live RPC (blocked on the live
-  transport, issue #13).
+  transport, issue #13). `POST /api/v1/contracts/verify` is available with an
+  offline fixture only.
 - Persistence of users, webhooks, jobs, or audit events across restarts.
   API-key persistence is available through `FileKeyStore`; the default remains
   in memory.

@@ -14,7 +14,9 @@ document is the envelope version from `observatory_core::SCHEMA_VERSION`; the
 changes, and `crates/observatory-output` tests assert both stay in sync.
 
 `error.schema.json` describes error reports, which use `code` and `message`
-instead of `data`.
+instead of `data`. Current CLI and API error reports also carry `tool` and
+`version` producer metadata; those properties are optional in the schema so
+older stored error reports remain valid.
 
 ## Canonical interface
 

@@ -1,0 +1,111 @@
+# GitLab CI example for Stellar Contract Observatory.
+#
+# Copy this file to .gitlab-ci.yml or include it from your pipeline. It builds
+# the CLI from a pinned ref, then runs inspect (SARIF and JSON), diff, compat
+# with --policy-file, and verify artifact, keeping all reports as artifacts.
+#
+# Required inputs (override these variables in the pipeline or CI/CD settings):
+#   BASELINE_WASM  Baseline contract artifact for diff/compat.
+#   CONTRACT_WASM  Updated/head artifact for inspect/diff/compat/verify.
+#   POLICY_FILE    Compatibility policy document (see compatibility-policy.yml).
+#   CONTRACT_ID    Deployed contract id (C... StrKey) for verify artifact.
+#   RPC_FIXTURE    Offline getLedgerEntries fixture for verify artifact.
+#   NETWORK        Network label for verify artifact (testnet by default).
+# The defaults below point at the repository's demo fixtures so the example can
+# be smoke-tested locally; replace them with your own build outputs.
+#
+# Secrets: none of these commands need credentials. Do not commit API keys,
+# tokens, or webhook secrets; use masked/protected GitLab CI/CD variables if a
+# later step talks to the REST API. Reports contain artifact hashes, not secrets.
+
+stages:
+  - build
+  - observatory
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  OBSERVATORY_REPO: "https://github.com/Tech-Cred/stellar-contract-platform.git"
+  # Pin to a release tag or commit SHA. Do not track a moving branch in CI.
+  OBSERVATORY_REF: "v0.1.0"
+  BASELINE_WASM: "fixtures/compat/baseline.wasm"
+  CONTRACT_WASM: "fixtures/compat/head.wasm"
+  POLICY_FILE: "docs/examples/compatibility-policy.yml"
+  RPC_FIXTURE: "docs/examples/rpc-fixture.json"
+  CONTRACT_ID: "CAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQTD2L"
+  NETWORK: "testnet"
+  REPORT_DIR: "observatory-reports"
+
+# Merge requests, the default branch, and tags get the full check. Other
+# branches do not spend CI minutes unless explicitly included.
+.observatory-rules:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+build-observatory:
+  stage: build
+  image: rust:1.88-bookworm
+  extends: .observatory-rules
+  variables:
+    CARGO_TARGET_DIR: "$CI_PROJECT_DIR/.observatory-target"
+  # Cache the registry and compiled dependencies. The key is fixed to the
+  # toolchain; bump it when the Rust version or build flags change. Keep
+  # CARGO_TARGET_DIR separate from any application target directory.
+  cache:
+    key: observatory-rust-1.88
+    paths:
+      - .cargo/registry/
+      - .observatory-target/
+  script:
+    - git init --quiet .observatory-src
+    - git -C .observatory-src remote add origin "${OBSERVATORY_REPO}"
+    - git -C .observatory-src fetch --depth 1 origin "${OBSERVATORY_REF}"
+    - git -C .observatory-src checkout --quiet --detach FETCH_HEAD
+    - cargo build --release --locked --manifest-path .observatory-src/Cargo.toml -p observatory-cli
+  artifacts:
+    paths:
+      - .observatory-target/release/stellar-contract-platform
+    expire_in: 1 day
+
+observatory:
+  stage: observatory
+  image: rust:1.88-bookworm
+  extends: .observatory-rules
+  needs:
+    - job: build-observatory
+      artifacts: true
+  variables:
+    BIN: "$CI_PROJECT_DIR/.observatory-target/release/stellar-contract-platform"
+  script:
+    - |
+      set -u
+      mkdir -p "${REPORT_DIR}"
+      code=0
+      run() {
+        name="$1"
+        shift
+        set +e
+        "$@" > "${REPORT_DIR}/${name}"
+        rc=$?
+        set -e
+        if [ "${rc}" -ne 0 ]; then
+          echo "${name}: exit ${rc}" >&2
+          if [ "${code}" -eq 0 ]; then
+            code="${rc}"
+          fi
+        fi
+      }
+      run inspect.sarif "${BIN}" inspect "${CONTRACT_WASM}" --security --format sarif
+      run inspect.json "${BIN}" inspect "${CONTRACT_WASM}" --security --json
+      run diff.json "${BIN}" diff "${BASELINE_WASM}" "${CONTRACT_WASM}" --json
+      run compat.json "${BIN}" compat "${BASELINE_WASM}" "${CONTRACT_WASM}" --policy-file "${POLICY_FILE}" --json
+      run verify.json "${BIN}" verify artifact "${CONTRACT_WASM}" --contract "${CONTRACT_ID}" --rpc-fixture "${RPC_FIXTURE}" --network "${NETWORK}" --json
+      # Preserve the first failing CLI exit code (2, 3, 4, 6, 7, or 8).
+      exit "${code}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - observatory-reports/*.json
+      - observatory-reports/*.sarif

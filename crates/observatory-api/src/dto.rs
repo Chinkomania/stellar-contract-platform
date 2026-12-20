@@ -77,6 +77,25 @@ pub struct EventsRequest {
     pub limit: Option<usize>,
 }
 
+/// Request body for deployment verification.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyRequest {
+    /// Base64-encoded local WASM artifact.
+    pub wasm_base64: String,
+    /// Contract id (`C...` StrKey).
+    pub contract_id: String,
+    /// Explicit network label: `public`/`mainnet`, `testnet`, or `futurenet`.
+    pub network: String,
+    /// RPC endpoint URL; validated even though no live request is made yet.
+    pub endpoint: String,
+    /// Offline RPC fixture (`MockTransport` JSON shape), matching CLI `--rpc-fixture`.
+    ///
+    /// Required in this build until live RPC verification is enabled.
+    #[serde(default)]
+    pub rpc_fixture: Option<Value>,
+}
+
 /// Request body for enqueuing a background job.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,5 +203,21 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(compatibility.policy, "strict");
+        let verify: VerifyRequest = serde_json::from_value(json!({
+            "wasm_base64": "AA==",
+            "contract_id": "C...",
+            "network": "testnet",
+            "endpoint": "https://example.org"
+        }))
+        .unwrap();
+        assert!(verify.rpc_fixture.is_none());
+        assert!(serde_json::from_value::<VerifyRequest>(json!({
+            "wasm_base64": "AA==",
+            "contract_id": "C...",
+            "network": "testnet",
+            "endpoint": "https://example.org",
+            "unknown": true
+        }))
+        .is_err());
     }
 }
