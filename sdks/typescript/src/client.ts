@@ -37,16 +37,20 @@ import type {
   InterfaceDiff,
   Job,
   JobCancelled,
+  JobState,
   Page,
   PageQuery,
+  Permission,
   Readiness,
   Report,
+  Role,
   SpecResponse,
   SpecSummary,
   UpdateWebhookRequest,
   VersionInfo,
   WebhookCreated,
   WebhookDeleted,
+  WebhookEventName,
   WebhookSubscription,
 } from "./models.ts";
 
@@ -714,7 +718,10 @@ function generateIdempotencyKey(): string {
 }
 
 function queryString(
-  params: Record<string, string | number | undefined> | undefined,
+  params:
+    | PageQuery
+    | Record<string, string | number | undefined>
+    | undefined,
 ): string {
   if (params === undefined) {
     return "";
