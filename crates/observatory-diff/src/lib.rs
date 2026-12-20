@@ -73,6 +73,41 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
+    /// Every change kind, in stable declaration order.
+    pub const ALL: [ChangeKind; 12] = [
+        ChangeKind::FunctionAdded,
+        ChangeKind::FunctionRemoved,
+        ChangeKind::FunctionChanged,
+        ChangeKind::FunctionRenamed,
+        ChangeKind::TypeAdded,
+        ChangeKind::TypeRemoved,
+        ChangeKind::TypeRenamed,
+        ChangeKind::TypeChanged,
+        ChangeKind::EventAdded,
+        ChangeKind::EventRemoved,
+        ChangeKind::EventRenamed,
+        ChangeKind::EventChanged,
+    ];
+
+    /// The stable snake_case name used in JSON.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::FunctionAdded => "function_added",
+            ChangeKind::FunctionRemoved => "function_removed",
+            ChangeKind::FunctionChanged => "function_changed",
+            ChangeKind::FunctionRenamed => "function_renamed",
+            ChangeKind::TypeAdded => "type_added",
+            ChangeKind::TypeRemoved => "type_removed",
+            ChangeKind::TypeRenamed => "type_renamed",
+            ChangeKind::TypeChanged => "type_changed",
+            ChangeKind::EventAdded => "event_added",
+            ChangeKind::EventRemoved => "event_removed",
+            ChangeKind::EventRenamed => "event_renamed",
+            ChangeKind::EventChanged => "event_changed",
+        }
+    }
+
     fn rank(self) -> u8 {
         match self {
             ChangeKind::FunctionRemoved => 0,

@@ -29,9 +29,15 @@
 //! If the baseline interface is empty there is nothing to compare against, so
 //! the status is [`CompatibilityStatus::Unknown`] rather than a false verdict.
 
-use observatory_diff::{diff, ChangeKind, InterfaceDiff, Severity};
+use std::collections::BTreeMap;
+use std::fmt;
+
+use observatory_core::{ObservatoryError, Result};
+pub use observatory_diff::ChangeKind;
+use observatory_diff::{diff, InterfaceDiff, Severity};
 use observatory_interface::ContractInterface;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The overall compatibility verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,22 +51,68 @@ pub enum CompatibilityStatus {
     Unknown,
 }
 
-/// Configuration of the compatibility rules.
+/// The action a policy assigns to a change kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeAction {
+    /// The change makes the interface incompatible.
+    Breaking,
+    /// The change is reported as a non-breaking note.
+    Note,
+}
+
+impl ChangeAction {
+    /// The stable wire name (`breaking` or `note`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeAction::Breaking => "breaking",
+            ChangeAction::Note => "note",
+        }
+    }
+}
+
+const LEGACY_FIELDS: [&str; 6] = [
+    "function_removal_is_breaking",
+    "signature_change_is_breaking",
+    "type_removal_is_breaking",
+    "type_change_is_breaking",
+    "event_removal_is_breaking",
+    "event_change_is_breaking",
+];
+
+const POLICY_FIELDS: [&str; 7] = [
+    "rules",
+    "function_removal_is_breaking",
+    "signature_change_is_breaking",
+    "type_removal_is_breaking",
+    "type_change_is_breaking",
+    "event_removal_is_breaking",
+    "event_change_is_breaking",
+];
+
+/// Configuration of the compatibility rules.
+///
+/// The policy maps every [`ChangeKind`] to a [`ChangeAction`]. The canonical
+/// JSON representation is an object with a single `rules` object whose keys are
+/// the snake_case change kinds in [`ChangeKind::ALL`] declaration order and
+/// whose values are `breaking` or `note`:
+///
+/// ```json
+/// {
+///   "rules": {
+///     "function_added": "note",
+///     "function_removed": "breaking"
+///   }
+/// }
+/// ```
+///
+/// Deserialization still accepts the legacy six-boolean policy documents; see
+/// [`CompatibilityPolicy::from_legacy`]. Serialization always emits the
+/// canonical map form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompatibilityPolicy {
-    /// Removing a function is breaking.
-    pub function_removal_is_breaking: bool,
-    /// Changing a function signature is breaking.
-    pub signature_change_is_breaking: bool,
-    /// Removing a type is breaking.
-    pub type_removal_is_breaking: bool,
-    /// Changing a type definition is breaking.
-    pub type_change_is_breaking: bool,
-    /// Removing an event is breaking.
-    pub event_removal_is_breaking: bool,
-    /// Changing an event definition is breaking.
-    pub event_change_is_breaking: bool,
+    rules: BTreeMap<ChangeKind, ChangeAction>,
 }
 
 impl Default for CompatibilityPolicy {
@@ -70,17 +122,28 @@ impl Default for CompatibilityPolicy {
 }
 
 impl CompatibilityPolicy {
-    /// The default strict policy.
+    /// The default strict policy: removals, renames, and changes are breaking;
+    /// additions are notes.
     #[must_use]
     pub fn strict() -> Self {
-        CompatibilityPolicy {
-            function_removal_is_breaking: true,
-            signature_change_is_breaking: true,
-            type_removal_is_breaking: true,
-            type_change_is_breaking: true,
-            event_removal_is_breaking: true,
-            event_change_is_breaking: true,
+        let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
+            .into_iter()
+            .map(|kind| (kind, ChangeAction::Note))
+            .collect();
+        for kind in [
+            ChangeKind::FunctionRemoved,
+            ChangeKind::FunctionChanged,
+            ChangeKind::FunctionRenamed,
+            ChangeKind::TypeRemoved,
+            ChangeKind::TypeRenamed,
+            ChangeKind::TypeChanged,
+            ChangeKind::EventRemoved,
+            ChangeKind::EventRenamed,
+            ChangeKind::EventChanged,
+        ] {
+            rules.insert(kind, ChangeAction::Breaking);
         }
+        Self { rules }
     }
 
     /// A lenient policy that treats all changes as non-breaking notes.
@@ -89,30 +152,158 @@ impl CompatibilityPolicy {
     /// interface change; use it deliberately.
     #[must_use]
     pub fn lenient() -> Self {
-        CompatibilityPolicy {
-            function_removal_is_breaking: false,
-            signature_change_is_breaking: false,
-            type_removal_is_breaking: false,
-            type_change_is_breaking: false,
-            event_removal_is_breaking: false,
-            event_change_is_breaking: false,
+        let rules = ChangeKind::ALL
+            .into_iter()
+            .map(|kind| (kind, ChangeAction::Note))
+            .collect();
+        Self { rules }
+    }
+
+    /// Build a policy from an explicit change-kind map.
+    ///
+    /// Every [`ChangeKind`] must be present; a missing kind is rejected so a
+    /// typo or omitted kind cannot silently fall back to a default.
+    pub fn from_rules(rules: BTreeMap<ChangeKind, ChangeAction>) -> Result<Self> {
+        for kind in ChangeKind::ALL {
+            if !rules.contains_key(&kind) {
+                return Err(ObservatoryError::invalid(format!(
+                    "compatibility policy is missing a rule for `{}`",
+                    kind.as_str()
+                )));
+            }
         }
+        Ok(Self { rules })
+    }
+
+    /// Build a policy from the legacy six-boolean document.
+    fn from_legacy(legacy: &BTreeMap<String, bool>) -> std::result::Result<Self, String> {
+        for field in LEGACY_FIELDS {
+            if !legacy.contains_key(field) {
+                return Err(format!("missing field `{field}`"));
+            }
+        }
+        let breaking = |field: &str| legacy[field];
+        let mut rules = BTreeMap::new();
+        for kind in ChangeKind::ALL {
+            let is_breaking = match kind {
+                ChangeKind::FunctionAdded | ChangeKind::TypeAdded | ChangeKind::EventAdded => false,
+                ChangeKind::FunctionRemoved => breaking("function_removal_is_breaking"),
+                ChangeKind::FunctionChanged | ChangeKind::FunctionRenamed => {
+                    breaking("signature_change_is_breaking")
+                }
+                ChangeKind::TypeRemoved | ChangeKind::TypeRenamed => {
+                    breaking("type_removal_is_breaking")
+                }
+                ChangeKind::TypeChanged => breaking("type_change_is_breaking"),
+                ChangeKind::EventRemoved | ChangeKind::EventRenamed => {
+                    breaking("event_removal_is_breaking")
+                }
+                ChangeKind::EventChanged => breaking("event_change_is_breaking"),
+            };
+            rules.insert(
+                kind,
+                if is_breaking {
+                    ChangeAction::Breaking
+                } else {
+                    ChangeAction::Note
+                },
+            );
+        }
+        Ok(Self { rules })
+    }
+
+    /// The per-change-kind rule map, in stable change-kind order.
+    #[must_use]
+    pub fn rules(&self) -> &BTreeMap<ChangeKind, ChangeAction> {
+        &self.rules
+    }
+
+    /// Replace the action for one change kind.
+    pub fn set_action(&mut self, kind: ChangeKind, action: ChangeAction) {
+        self.rules.insert(kind, action);
+    }
+
+    /// Return a copy with the action for one change kind replaced.
+    #[must_use]
+    pub fn with_action(mut self, kind: ChangeKind, action: ChangeAction) -> Self {
+        self.set_action(kind, action);
+        self
+    }
+
+    /// The action assigned to a change kind.
+    #[must_use]
+    pub fn action(&self, kind: ChangeKind) -> ChangeAction {
+        self.rules.get(&kind).copied().unwrap_or(ChangeAction::Note)
     }
 
     /// Whether a change kind is breaking under this policy.
     #[must_use]
     pub fn is_breaking(&self, kind: ChangeKind) -> bool {
-        match kind {
-            ChangeKind::FunctionRemoved => self.function_removal_is_breaking,
-            ChangeKind::FunctionRenamed | ChangeKind::FunctionChanged => {
-                self.signature_change_is_breaking
+        self.action(kind) == ChangeAction::Breaking
+    }
+}
+
+impl<'de> Deserialize<'de> for CompatibilityPolicy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PolicyVisitor;
+
+        impl<'de> Visitor<'de> for PolicyVisitor {
+            type Value = CompatibilityPolicy;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a compatibility policy with a `rules` map or the legacy boolean fields",
+                )
             }
-            ChangeKind::TypeRemoved | ChangeKind::TypeRenamed => self.type_removal_is_breaking,
-            ChangeKind::TypeChanged => self.type_change_is_breaking,
-            ChangeKind::EventRemoved | ChangeKind::EventRenamed => self.event_removal_is_breaking,
-            ChangeKind::EventChanged => self.event_change_is_breaking,
-            ChangeKind::FunctionAdded | ChangeKind::TypeAdded | ChangeKind::EventAdded => false,
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut rules: Option<BTreeMap<ChangeKind, ChangeAction>> = None;
+                let mut legacy: BTreeMap<String, bool> = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "rules" {
+                        if rules.is_some() {
+                            return Err(de::Error::duplicate_field("rules"));
+                        }
+                        rules = Some(map.next_value()?);
+                        continue;
+                    }
+                    if !LEGACY_FIELDS.contains(&key.as_str()) {
+                        return Err(de::Error::custom(format!(
+                            "unknown field `{key}`, expected one of {}",
+                            POLICY_FIELDS
+                                .iter()
+                                .map(|field| format!("`{field}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                    if legacy.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                    let value = map.next_value::<bool>().map_err(|error| {
+                        de::Error::custom(format!("invalid value for `{key}`: {error}"))
+                    })?;
+                    legacy.insert(key, value);
+                }
+                if let Some(rules) = rules {
+                    if !legacy.is_empty() {
+                        return Err(de::Error::custom(
+                            "compatibility policy cannot combine `rules` with legacy boolean fields",
+                        ));
+                    }
+                    return CompatibilityPolicy::from_rules(rules).map_err(de::Error::custom);
+                }
+                CompatibilityPolicy::from_legacy(&legacy).map_err(de::Error::custom)
+            }
         }
+
+        deserializer.deserialize_map(PolicyVisitor)
     }
 }
 
@@ -293,5 +484,130 @@ mod tests {
         let first = assess(&old, &new, CompatibilityPolicy::default());
         let second = assess(&old, &new, CompatibilityPolicy::default());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn presets_cover_every_change_kind() {
+        let strict = CompatibilityPolicy::strict();
+        let lenient = CompatibilityPolicy::lenient();
+        assert_eq!(strict.rules().len(), ChangeKind::ALL.len());
+        assert_eq!(lenient.rules().len(), ChangeKind::ALL.len());
+        for kind in ChangeKind::ALL {
+            assert_eq!(
+                strict.rules().get(&kind).copied(),
+                Some(strict.action(kind))
+            );
+            assert_eq!(lenient.action(kind), ChangeAction::Note);
+            assert!(!lenient.is_breaking(kind), "{}", kind.as_str());
+            let expected_breaking = !matches!(
+                kind,
+                ChangeKind::FunctionAdded | ChangeKind::TypeAdded | ChangeKind::EventAdded
+            );
+            assert_eq!(
+                strict.is_breaking(kind),
+                expected_breaking,
+                "{}",
+                kind.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn every_change_kind_is_configurable() {
+        for kind in ChangeKind::ALL {
+            let policy = CompatibilityPolicy::lenient().with_action(kind, ChangeAction::Breaking);
+            assert!(policy.is_breaking(kind), "{}", kind.as_str());
+            for other in ChangeKind::ALL {
+                assert_eq!(
+                    policy.is_breaking(other),
+                    other == kind,
+                    "{} vs {}",
+                    kind.as_str(),
+                    other.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn configured_addition_can_be_breaking() {
+        let old = interface(vec![spec_function("a", &[], None)]);
+        let new = interface(vec![
+            spec_function("a", &[], None),
+            spec_function("b", &[], None),
+        ]);
+        let policy = CompatibilityPolicy::strict()
+            .with_action(ChangeKind::FunctionAdded, ChangeAction::Breaking);
+        let assessment = assess(&old, &new, policy);
+        assert_eq!(assessment.status, CompatibilityStatus::Incompatible);
+        assert!(assessment.reasons.iter().any(|reason| reason.breaking));
+    }
+
+    #[test]
+    fn policy_json_uses_canonical_rules_map() {
+        let policy = CompatibilityPolicy::strict();
+        let value = serde_json::to_value(&policy).unwrap();
+        let rules = value["rules"].as_object().unwrap();
+        assert_eq!(rules.len(), ChangeKind::ALL.len());
+        assert_eq!(rules["function_added"], "note");
+        assert_eq!(rules["function_removed"], "breaking");
+        assert_eq!(rules["event_changed"], "breaking");
+        let decoded: CompatibilityPolicy = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, policy);
+    }
+
+    #[test]
+    fn policy_document_validation_rejects_bad_input() {
+        let mut document = serde_json::to_value(CompatibilityPolicy::strict()).unwrap();
+        document["rules"]["no_such_kind"] = serde_json::json!("breaking");
+        let error = serde_json::from_value::<CompatibilityPolicy>(document).unwrap_err();
+        assert!(error.to_string().contains("no_such_kind"), "{error}");
+
+        let mut document = serde_json::to_value(CompatibilityPolicy::strict()).unwrap();
+        document["rules"]["function_removed"] = serde_json::json!("maybe");
+        let error = serde_json::from_value::<CompatibilityPolicy>(document).unwrap_err();
+        assert!(error.to_string().contains("maybe"), "{error}");
+
+        let mut document = serde_json::to_value(CompatibilityPolicy::strict()).unwrap();
+        document["rules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("function_removed");
+        let error = serde_json::from_value::<CompatibilityPolicy>(document).unwrap_err();
+        assert!(error.to_string().contains("function_removed"), "{error}");
+
+        let error = serde_json::from_str::<CompatibilityPolicy>(
+            r#"{"rules":{"function_removed":"breaking"},"function_removal_is_breaking":true}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot combine"), "{error}");
+
+        let error = serde_json::from_str::<CompatibilityPolicy>(r#"{"unknown":true}"#).unwrap_err();
+        assert!(error.to_string().contains("unknown"), "{error}");
+        assert!(error.to_string().contains("unknown"), "{error}");
+    }
+
+    #[test]
+    fn legacy_boolean_documents_still_parse() {
+        let strict = r#"{
+            "function_removal_is_breaking": true,
+            "signature_change_is_breaking": true,
+            "type_removal_is_breaking": true,
+            "type_change_is_breaking": true,
+            "event_removal_is_breaking": true,
+            "event_change_is_breaking": true
+        }"#;
+        assert_eq!(
+            serde_json::from_str::<CompatibilityPolicy>(strict).unwrap(),
+            CompatibilityPolicy::strict()
+        );
+        let lenient = strict.replace("true", "false");
+        assert_eq!(
+            serde_json::from_str::<CompatibilityPolicy>(&lenient).unwrap(),
+            CompatibilityPolicy::lenient()
+        );
+        let missing = r#"{"function_removal_is_breaking": false}"#;
+        let error = serde_json::from_str::<CompatibilityPolicy>(missing).unwrap_err();
+        assert!(error.to_string().contains("missing field"), "{error}");
     }
 }

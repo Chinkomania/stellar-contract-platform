@@ -105,3 +105,29 @@ It exposes the same methods as the Rust client. Timeouts reject with
 `ApiError` carrying the stable `code`. Models mirror `docs/schemas/` and the
 OpenAPI document. Run the tests with `node --test` from `sdks/typescript`; see
 `sdks/typescript/README.md`.
+
+## Python client
+
+`sdks/python` is a standard-library-only client (Python 3.9 or newer; no pip
+dependencies). Request and response models are dataclasses.
+
+```python
+from observatory_client import ObservatoryClient, ApiError
+
+client = ObservatoryClient(
+    "http://127.0.0.1:8080",
+    api_key="sco_<id>_<secret>",
+    timeout=10.0,
+    max_retries=2,
+)
+report = client.inspect(wasm, security=True)
+print(report.wasm.artifact_sha256)
+```
+
+It exposes the same methods as the other clients plus `error_catalog`. Timeouts
+raise `TimeoutError`; transient transport failures and retryable HTTP statuses
+are retried with exponential backoff and `Retry-After`; API failures raise
+`ApiError` carrying the stable `code`. Models mirror `docs/schemas/` and the
+OpenAPI document. Run the tests with `python -m unittest discover -s tests`
+from `sdks/python`; the live tests start a loopback `api serve` instance and
+are skipped if the CLI binary is not built. See `sdks/python/README.md`.

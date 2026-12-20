@@ -17,3 +17,16 @@ contracts.
 The gate pair is what a pull request compares: editing `head.wasm` to remove or
 change a public entry makes the workflow fail with exit code `6`. The negative
 pair exists so the workflow also proves its own failure path on every run.
+
+Local verification with the built CLI:
+
+```bash
+cargo build -p observatory-cli --locked
+target/debug/stellar-contract-platform compat \
+  fixtures/compat/baseline.wasm fixtures/compat/head.wasm --policy strict
+echo "gate exit: $?"   # 0, compatible
+
+target/debug/stellar-contract-platform compat \
+  fixtures/compat/negative/baseline.wasm fixtures/compat/negative/head.wasm --policy strict
+echo "negative exit: $?"   # 6, incompatible
+```

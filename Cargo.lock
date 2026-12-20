@@ -1401,6 +1401,7 @@ dependencies = [
  "observatory-spec",
  "observatory-testutil",
  "serde",
+ "serde_json",
  "stellar-xdr",
 ]
 
