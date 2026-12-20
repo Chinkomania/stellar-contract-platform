@@ -36,8 +36,25 @@ X-API-Key: sco_<id>_<secret>
 
 Keys are random; only a SHA-256 hash is stored, and the hash is never returned.
 The plaintext is shown exactly once at creation. The default store is in memory;
-a `FileKeyStore` persists only ids, hashes, roles, labels, and revocation state,
-so keys survive a restart without ever writing the plaintext to disk.
+a `FileKeyStore` persists only ids, hashes, roles, labels, scopes, revocation
+state, and any rotation expiry, so keys survive a restart without ever writing
+the plaintext to disk.
+
+### Rotating a key
+
+Keys can be rotated without downtime. The replacement inherits the old key's
+role, scopes, and label, and always receives a freshly generated random secret
+(secrets are never reused).
+
+1. Call `POST /api/v1/keys/{id}/rotate` with `{"grace_secs": 3600}` to keep the
+   old key authenticating for one hour while the replacement is deployed. Send
+   `{}` (or `"grace_secs": 0`) to revoke the old key immediately.
+2. The response (`201`) contains the replacement's id and plaintext exactly
+   once. Store the new secret in the client deployment and switch requests over.
+3. Both keys authenticate during the grace window. When the window expires the
+   old key is rejected with `401`, exactly as if it had been revoked. The old
+   key can also be revoked early with `DELETE /api/v1/keys/{id}`.
+4. Confirm the replacement works, then remove the old secret from clients.
 
 | Status | Body `code` | Meaning |
 | ------ | ----------- | ------- |
@@ -190,9 +207,19 @@ Body: `{ "role": "viewer|developer|maintainer|admin", "label": "ci", "scopes": [
 The response (`201`) contains the plaintext exactly once; listing never returns it.
 
 ### `GET /api/v1/keys` (admin)
-Lists key metadata (id, role, label, revocation state) as a paginated
+Lists key metadata (id, role, scopes, label, revocation state, and any
+rotation expiry) as a paginated
 [`Page`](#pagination). Requires `manage_keys`. Hashes, secrets, and plaintext
 are never included.
+
+### `POST /api/v1/keys/{id}/rotate` (admin)
+Rotates a live key. Requires `manage_keys`. Body:
+`{ "grace_secs": 3600 }` (`grace_secs` is optional; absent or `0` revokes the
+old key immediately). The response (`201`) has the same shape as key creation,
+plus `replaces` (the old id) and `grace_secs`. The replacement inherits the old
+key's role, scopes, and label with a new random secret; the old key stays valid
+until `now + grace_secs` and is rejected afterwards. An unknown, revoked, or
+expired id returns `404`.
 
 ### `DELETE /api/v1/keys/{id}` (admin)
 Revokes a key. Requires `manage_keys`. Revocation takes effect immediately; the

@@ -208,6 +208,18 @@ pub fn document() -> Value {
                         }
                     }
                 },
+                "RotateKeyRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {
+                        "grace_secs": {
+                            "type": ["integer", "null"],
+                            "minimum": 0,
+                            "description": "Seconds the old key remains valid after rotation; absent or zero revokes it immediately."
+                        }
+                    }
+                },
                 "CreateWebhookRequest": {
                     "type": "object",
                     "additionalProperties": false,
@@ -350,6 +362,7 @@ fn request_schema_for(path: &str) -> Option<&'static str> {
         "/api/v1/jobs" => Some("CreateJobRequest"),
         "/api/v1/jobs/cancel" => Some("CancelJobRequest"),
         "/api/v1/keys" => Some("CreateKeyRequest"),
+        "/api/v1/keys/{id}/rotate" => Some("RotateKeyRequest"),
         "/api/v1/webhooks" => Some("CreateWebhookRequest"),
         "/api/v1/webhooks/{id}" => Some("UpdateWebhookRequest"),
         _ => None,
@@ -392,6 +405,7 @@ fn summary_for(path: &str) -> &'static str {
         "/api/v1/audit/events" => "Read the structured audit log",
         "/api/v1/keys" => "Create or list API keys",
         "/api/v1/keys/{id}" => "Revoke an API key",
+        "/api/v1/keys/{id}/rotate" => "Rotate an API key",
         "/api/v1/webhooks" => "List or create webhook subscriptions",
         "/api/v1/webhooks/{id}" => "Read, update, or delete a webhook subscription",
         _ => "Operation",
@@ -453,10 +467,8 @@ mod tests {
                 "{name} must be closed to unknown fields"
             );
             assert!(
-                component["required"]
-                    .as_array()
-                    .is_some_and(|r| !r.is_empty()),
-                "{name} must declare required fields"
+                component["required"].is_array(),
+                "{name} must declare a required field list"
             );
         }
     }

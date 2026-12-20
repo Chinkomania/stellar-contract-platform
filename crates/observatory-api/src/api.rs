@@ -26,8 +26,8 @@ use serde_json::Value;
 
 use crate::dto::{
     decode_wasm, CancelJobRequest, CompatibilityRequest, CreateJobRequest, CreateKeyRequest,
-    CreateWebhookRequest, DiffRequest, EventsRequest, InspectRequest, UpdateWebhookRequest,
-    VerifyRequest, WasmRequest,
+    CreateWebhookRequest, DiffRequest, EventsRequest, InspectRequest, RotateKeyRequest,
+    UpdateWebhookRequest, VerifyRequest, WasmRequest,
 };
 use crate::errors::entry as error_entry;
 use crate::http::{Request, Response};
@@ -334,6 +334,37 @@ impl Api {
         revoked
     }
 
+    /// Rotate a live key, returning `(plaintext, record)` for the replacement.
+    ///
+    /// The replacement inherits the old key's role, scopes, and label with a
+    /// freshly generated secret. With `grace_secs`, the old key remains valid
+    /// until `now_secs + grace_secs`; otherwise it is revoked immediately.
+    /// Returns `Ok(None)` when the id is unknown or no longer active.
+    pub fn rotate_key(
+        &self,
+        id: &str,
+        grace_secs: Option<u64>,
+        now_secs: u64,
+    ) -> CoreResult<Option<(String, ApiKeyRecord)>> {
+        let rotated = {
+            let mut keys = self.keys.write().expect("key store poisoned");
+            keys.rotate(id, grace_secs, now_secs)?
+        };
+        self.record_audit(
+            None,
+            "key.rotate",
+            &format!("key:{id}"),
+            if rotated.is_some() {
+                "success"
+            } else {
+                "failure"
+            },
+            None,
+            now_secs,
+        );
+        Ok(rotated)
+    }
+
     /// Change a live key's role.
     pub fn change_role(&self, id: &str, role: Role) -> bool {
         let changed = {
@@ -368,7 +399,7 @@ impl Api {
             self.counter.fetch_add(1, Ordering::Relaxed) + 1
         );
         self.metrics.record_request();
-        let principal = self.principal(request);
+        let principal = self.principal(request, now_secs);
         let rate_key = principal
             .as_ref()
             .map(|principal| principal.key_id.clone())
@@ -612,7 +643,7 @@ impl Api {
         headers
     }
 
-    fn principal(&self, request: &Request) -> Option<Principal> {
+    fn principal(&self, request: &Request, now_secs: u64) -> Option<Principal> {
         let provided = request
             .header("x-api-key")
             .map(str::to_string)
@@ -623,7 +654,7 @@ impl Api {
                     .map(str::to_string)
             })?;
         let keys = self.keys.read().expect("key store poisoned");
-        keys.authenticate(&provided)
+        keys.authenticate_at(&provided, now_secs)
     }
 
     fn require(
@@ -716,6 +747,35 @@ impl Api {
                 let page_request = PageRequest::parse(request)?;
                 let page = page_of(self.list_keys(), page_request.skip, page_request.limit);
                 Ok(response(200, "api_keys", &page))
+            }
+            ("POST", path) if path.starts_with("/api/v1/keys/") && path.ends_with("/rotate") => {
+                self.require(principal, Permission::ManageKeys)?;
+                let id = path
+                    .strip_prefix("/api/v1/keys/")
+                    .and_then(|rest| rest.strip_suffix("/rotate"))
+                    .unwrap_or_default();
+                if id.is_empty() || id.contains('/') {
+                    return Err(ApiError::not_found("unknown API key"));
+                }
+                let body: RotateKeyRequest = parse_json(request)?;
+                let (plaintext, record) = self
+                    .rotate_key(id, body.grace_secs, now_secs)
+                    .map_err(ApiError::from)?
+                    .ok_or_else(|| ApiError::not_found("unknown API key"))?;
+                Ok(response(
+                    201,
+                    "api_key",
+                    &serde_json::json!({
+                        "id": record.id,
+                        "role": record.role,
+                        "scopes": record.scopes,
+                        "label": record.label,
+                        "plaintext": plaintext,
+                        "replaces": id,
+                        "grace_secs": body.grace_secs,
+                        "note": "the plaintext key is shown once and cannot be retrieved again",
+                    }),
+                ))
             }
             ("DELETE", path) if path.starts_with("/api/v1/keys/") => {
                 self.require(principal, Permission::ManageKeys)?;
@@ -2487,6 +2547,159 @@ mod tests {
 
         let missing = with_key(delete("/api/v1/keys/does-not-exist"), &admin);
         assert_eq!(api.handle(&missing, "ip", 0).status, 404);
+    }
+
+    fn create_developer_key(api: &Api, admin: &str) -> (String, String) {
+        let response = api.handle(
+            &with_key(
+                post(
+                    "/api/v1/keys",
+                    serde_json::json!({ "role": "developer", "label": "ci" }),
+                ),
+                admin,
+            ),
+            "ip",
+            0,
+        );
+        assert_eq!(response.status, 201);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let plaintext = body["data"]["plaintext"].as_str().unwrap().to_string();
+        let id = body["data"]["id"].as_str().unwrap().to_string();
+        (id, plaintext)
+    }
+
+    #[test]
+    fn admin_can_rotate_a_key_without_grace() {
+        let (api, admin) = api_with_admin();
+        let (old_id, old_plaintext) = create_developer_key(&api, &admin);
+
+        let rotate = with_key(
+            post(
+                &format!("/api/v1/keys/{old_id}/rotate"),
+                serde_json::json!({}),
+            ),
+            &admin,
+        );
+        let response = api.handle(&rotate, "ip", 1_000);
+        assert_eq!(response.status, 201);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let new_plaintext = body["data"]["plaintext"].as_str().unwrap().to_string();
+        let new_id = body["data"]["id"].as_str().unwrap().to_string();
+        assert_ne!(new_plaintext, old_plaintext);
+        assert_ne!(new_id, old_id);
+        assert_eq!(body["data"]["role"], "developer");
+        assert_eq!(body["data"]["label"], "ci");
+        assert_eq!(body["data"]["replaces"], old_id);
+
+        let inspect = post(
+            "/api/v1/contracts/inspect",
+            serde_json::json!({ "wasm_base64": contract() }),
+        );
+        assert_eq!(
+            api.handle(&with_key(inspect.clone(), &old_plaintext), "ip", 1_000)
+                .status,
+            401
+        );
+        assert_eq!(
+            api.handle(&with_key(inspect, &new_plaintext), "ip", 1_000)
+                .status,
+            200
+        );
+    }
+
+    #[test]
+    fn rotate_with_grace_allows_old_key_only_during_the_window() {
+        let (api, admin) = api_with_admin();
+        let (old_id, old_plaintext) = create_developer_key(&api, &admin);
+
+        let rotate = with_key(
+            post(
+                &format!("/api/v1/keys/{old_id}/rotate"),
+                serde_json::json!({ "grace_secs": 60 }),
+            ),
+            &admin,
+        );
+        let response = api.handle(&rotate, "ip", 1_000);
+        assert_eq!(response.status, 201);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let new_plaintext = body["data"]["plaintext"].as_str().unwrap().to_string();
+
+        let inspect = post(
+            "/api/v1/contracts/inspect",
+            serde_json::json!({ "wasm_base64": contract() }),
+        );
+        assert_eq!(
+            api.handle(&with_key(inspect.clone(), &old_plaintext), "ip", 1_059)
+                .status,
+            200
+        );
+        assert_eq!(
+            api.handle(&with_key(inspect.clone(), &old_plaintext), "ip", 1_060)
+                .status,
+            401
+        );
+        assert_eq!(
+            api.handle(&with_key(inspect, &new_plaintext), "ip", 1_060)
+                .status,
+            200
+        );
+    }
+
+    #[test]
+    fn rotation_requires_manage_keys_and_rejects_unknown_ids() {
+        let (api, admin) = api_with_admin();
+        let (old_id, _) = create_developer_key(&api, &admin);
+        let developer = api.generate_key(Role::Developer, "dev").unwrap();
+
+        let rotate = post(
+            &format!("/api/v1/keys/{old_id}/rotate"),
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            api.handle(&with_key(rotate.clone(), &developer), "ip", 0)
+                .status,
+            403
+        );
+
+        let missing = with_key(
+            post("/api/v1/keys/does-not-exist/rotate", serde_json::json!({})),
+            &admin,
+        );
+        assert_eq!(api.handle(&missing, "ip", 0).status, 404);
+    }
+
+    #[test]
+    fn rotation_rejects_revoked_and_expired_keys() {
+        let (api, admin) = api_with_admin();
+        let (revoked_id, _) = create_developer_key(&api, &admin);
+        let revoke = with_key(delete(&format!("/api/v1/keys/{revoked_id}")), &admin);
+        assert_eq!(api.handle(&revoke, "ip", 1_000).status, 200);
+        let rotate_revoked = with_key(
+            post(
+                &format!("/api/v1/keys/{revoked_id}/rotate"),
+                serde_json::json!({}),
+            ),
+            &admin,
+        );
+        assert_eq!(api.handle(&rotate_revoked, "ip", 1_000).status, 404);
+
+        let (expired_id, _) = create_developer_key(&api, &admin);
+        let rotate = with_key(
+            post(
+                &format!("/api/v1/keys/{expired_id}/rotate"),
+                serde_json::json!({ "grace_secs": 10 }),
+            ),
+            &admin,
+        );
+        assert_eq!(api.handle(&rotate, "ip", 1_000).status, 201);
+        let rotate_expired = with_key(
+            post(
+                &format!("/api/v1/keys/{expired_id}/rotate"),
+                serde_json::json!({}),
+            ),
+            &admin,
+        );
+        assert_eq!(api.handle(&rotate_expired, "ip", 1_010).status, 404);
     }
 
     #[test]
