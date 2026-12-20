@@ -3,24 +3,31 @@
  */
 
 /** Stable error codes returned by the API and engine. */
+export const API_ERROR_CODES = [
+  "invalid_input",
+  "io",
+  "decode",
+  "unsupported",
+  "wasm",
+  "spec",
+  "rpc",
+  "verification",
+  "internal",
+  "unauthorized",
+  "forbidden",
+  "bad_request",
+  "not_found",
+  "method_not_allowed",
+  "unsupported_media_type",
+  "not_acceptable",
+  "rate_limited",
+  "cors_origin_denied",
+  "idempotency_conflict",
+] as const;
+
+/** Stable error codes returned by the API and engine. */
 export type ApiErrorCode =
-  | "bad_request"
-  | "unauthorized"
-  | "forbidden"
-  | "not_found"
-  | "method_not_allowed"
-  | "unsupported_media_type"
-  | "unprocessable_entity"
-  | "rate_limited"
-  | "internal"
-  | "invalid_input"
-  | "decode"
-  | "wasm"
-  | "spec"
-  | "unsupported"
-  | "rpc"
-  | "verification"
-  | "io"
+  | (typeof API_ERROR_CODES)[number]
   // Preserve codes added by newer servers without losing the literal typing of
   // the values above.
   | (string & {});
