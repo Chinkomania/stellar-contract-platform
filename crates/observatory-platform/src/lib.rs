@@ -22,7 +22,10 @@ pub mod webhook;
 pub mod webhook_delivery;
 
 pub use audit::{AuditEvent, AuditLog};
-pub use auth::{ApiKeyRecord, ApiKeyStore, KeyStore, Principal};
+pub use auth::{
+    current_unix_secs, ApiKeyRecord, ApiKeyStore, AuthenticationFailure, KeyStore, Principal,
+    LAST_USED_PERSIST_INTERVAL_SECS,
+};
 pub use config::{
     canonical_security_header_name, is_known_api_route_key, normalize_api_route_key,
     validate_api_route_keys, AuditConfig, CorsConfig, IpCidr, NetworkProfile, PlatformConfig,

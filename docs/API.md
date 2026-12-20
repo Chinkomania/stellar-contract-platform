@@ -96,8 +96,13 @@ X-RateLimit-Reset: 60
 Exceeding the limit returns `429` with `code: "rate_limited"`. The default is
 `PlatformConfig.rate_limit`. A stricter limit for one route does not affect the
 others: set `PlatformConfig.route_limits["<exact path>"]` (or
-`api.route_limits` in the project file). The headers always report the effective
-limit for the request's route.
+`api.route_limits` in the project file). Optional per-API-key limits are
+configured in `PlatformConfig.key_limits["<key id>"]`; route/global limits are
+checked first and, when allowed, the key limit is checked in a separate per-key
+window and its decision supplies the response headers. The limiter retains at
+most 4096 windows, evicting the least recently started window deterministically.
+Invalid limits (`limit == 0` or `window_secs == 0`) are rejected at
+configuration load.
 
 ## Idempotency
 
@@ -185,14 +190,21 @@ recursive scrape. The exposition is deterministic and contains no secrets.
 
 ### `POST /api/v1/keys` (admin)
 Creates an API key. Requires `manage_keys`.
-Body: `{ "role": "viewer|developer|maintainer|admin", "label": "ci", "scopes": ["run_analysis"] }`.
+Body: `{ "role": "viewer|developer|maintainer|admin", "label": "ci", "scopes": ["run_analysis"], "expires_at": 1893456000 }`.
 `scopes` is optional; when present it must be a subset of the role's permissions.
-The response (`201`) contains the plaintext exactly once; listing never returns it.
+`expires_at` is an optional epoch-seconds timestamp that must be in the future; a
+key is rejected with `401 key_expired` once `now >= expires_at`. The response
+(`201`) contains the plaintext exactly once, plus `last_used_at` and `expires_at`;
+listing never returns the plaintext.
 
 ### `GET /api/v1/keys` (admin)
-Lists key metadata (id, role, label, revocation state) as a paginated
+Lists key metadata (id, role, label, revocation state, optional `expires_at`, and
+optional `last_used_at` in epoch seconds) as a paginated
 [`Page`](#pagination). Requires `manage_keys`. Hashes, secrets, and plaintext
-are never included.
+are never included. `last_used_at` is updated on successful authentication
+(failed, revoked, and expired attempts do not update it) and persisted to
+`FileKeyStore` at most once per `LAST_USED_PERSIST_INTERVAL_SECS` (60 seconds)
+while always being updated in memory.
 
 ### `DELETE /api/v1/keys/{id}` (admin)
 Revokes a key. Requires `manage_keys`. Revocation takes effect immediately; the

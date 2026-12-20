@@ -10,6 +10,13 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of limiter windows retained in memory.
+///
+/// When the bound is reached, the least recently started window (ties broken by
+/// key) is evicted deterministically so many ephemeral keys cannot grow state
+/// without limit.
+pub const MAX_RATE_LIMIT_WINDOWS: usize = 4096;
+
 /// Rate-limit configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimitConfig {
@@ -86,6 +93,17 @@ impl RateLimiter {
         now_secs: u64,
     ) -> RateLimitDecision {
         let mut windows = self.windows.lock().expect("rate limiter poisoned");
+        if !windows.contains_key(key) && windows.len() >= MAX_RATE_LIMIT_WINDOWS {
+            if let Some(oldest_key) = windows
+                .iter()
+                .min_by(|(left_key, left), (right_key, right)| {
+                    (left.start, *left_key).cmp(&(right.start, *right_key))
+                })
+                .map(|(key, _)| key.clone())
+            {
+                windows.remove(&oldest_key);
+            }
+        }
         let window = windows.entry(key.to_string()).or_insert(Window {
             count: 0,
             start: now_secs,

@@ -141,6 +141,12 @@ pub struct PlatformConfig {
     /// slashes. A route not listed here falls back to [PlatformConfig::rate_limit].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_limits: BTreeMap<String, RateLimitConfig>,
+    /// Optional per-API-key limits, keyed by principal key id.
+    ///
+    /// Route/global limits are checked first; when a request is allowed by the
+    /// route limit, its key limit is checked in a separate per-key window.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_limits: BTreeMap<String, RateLimitConfig>,
     /// Cross-origin resource sharing policy. Denies all origins by default.
     #[serde(default)]
     pub cors: CorsConfig,
@@ -167,6 +173,7 @@ impl Default for PlatformConfig {
             require_auth: true,
             rate_limit: RateLimitConfig::default(),
             route_limits: BTreeMap::new(),
+            key_limits: BTreeMap::new(),
             cors: CorsConfig::default(),
             webhook_store_path: None,
             trusted_proxies: TrustedProxyConfig::default(),
@@ -527,6 +534,18 @@ impl PlatformConfig {
         config.trusted_proxies.validate()?;
         config.security_headers.validate()?;
         validate_api_route_keys(config.route_limits.keys().map(String::as_str))?;
+        validate_rate_limit_config("rate_limit", &config.rate_limit)?;
+        for (route, limit) in &config.route_limits {
+            validate_rate_limit_config(&format!("route_limits.{route}"), limit)?;
+        }
+        for (key, limit) in &config.key_limits {
+            if key.trim().is_empty() {
+                return Err(ObservatoryError::invalid(
+                    "key_limits entries must have a non-empty API key id",
+                ));
+            }
+            validate_rate_limit_config(&format!("key_limits.{key}"), limit)?;
+        }
         Ok(config)
     }
 
@@ -547,6 +566,26 @@ impl PlatformConfig {
             .map(|(_, limit)| *limit)
             .unwrap_or(self.rate_limit)
     }
+
+    /// The optional per-API-key limit for `key_id`.
+    #[must_use]
+    pub fn key_limit_for(&self, key_id: &str) -> Option<RateLimitConfig> {
+        self.key_limits.get(key_id).copied()
+    }
+}
+
+fn validate_rate_limit_config(name: &str, limit: &RateLimitConfig) -> Result<()> {
+    if limit.limit == 0 {
+        return Err(ObservatoryError::invalid(format!(
+            "{name}.limit must be at least 1"
+        )));
+    }
+    if limit.window_secs == 0 {
+        return Err(ObservatoryError::invalid(format!(
+            "{name}.window_secs must be at least 1"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

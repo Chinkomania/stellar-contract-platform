@@ -129,6 +129,9 @@ pub struct CreateKeyRequest {
     pub scopes: Option<Vec<String>>,
     /// Human-readable label.
     pub label: String,
+    /// Optional expiry timestamp in epoch seconds; must be in the future.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 /// Request body for creating a webhook subscription.

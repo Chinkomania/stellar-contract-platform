@@ -10,11 +10,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{ApiKeyRecord, ApiKeyStore, KeyStore, Principal};
+use crate::auth::{
+    current_unix_secs, ApiKeyRecord, ApiKeyStore, AuthenticationFailure, KeyStore, Principal,
+    LAST_USED_PERSIST_INTERVAL_SECS,
+};
 use crate::rbac::{Permission, Role};
 
 /// On-disk format version.
@@ -35,6 +40,10 @@ struct PersistedKey {
     scopes: Option<Vec<Permission>>,
     label: String,
     revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
 }
 
 impl From<ApiKeyRecord> for PersistedKey {
@@ -46,6 +55,8 @@ impl From<ApiKeyRecord> for PersistedKey {
             scopes: record.scopes,
             label: record.label,
             revoked: record.revoked,
+            last_used_at: record.last_used_at,
+            expires_at: record.expires_at,
         }
     }
 }
@@ -59,6 +70,8 @@ impl From<PersistedKey> for ApiKeyRecord {
             scopes: key.scopes,
             label: key.label,
             revoked: key.revoked,
+            last_used_at: key.last_used_at,
+            expires_at: key.expires_at,
         }
     }
 }
@@ -71,7 +84,10 @@ impl From<PersistedKey> for ApiKeyRecord {
 pub struct FileKeyStore {
     path: PathBuf,
     inner: ApiKeyStore,
+    last_used_persisted_at: Mutex<Option<u64>>,
 }
+
+static PERSIST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl FileKeyStore {
     /// Open (or create) a store at `path`.
@@ -101,13 +117,34 @@ impl FileKeyStore {
         } else {
             ApiKeyStore::new()
         };
-        Ok(FileKeyStore { path, inner })
+        Ok(FileKeyStore {
+            path,
+            inner,
+            last_used_persisted_at: Mutex::new(None),
+        })
     }
 
     /// The backing file path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn persist_last_used_if_due(&self, now_secs: u64) {
+        let mut last_persisted = self
+            .last_used_persisted_at
+            .lock()
+            .expect("last-used persistence clock poisoned");
+        let due = last_persisted.is_none_or(|previous| {
+            now_secs < previous
+                || now_secs.saturating_sub(previous) >= LAST_USED_PERSIST_INTERVAL_SECS
+        });
+        if !due {
+            return;
+        }
+        *last_persisted = Some(now_secs);
+        drop(last_persisted);
+        let _ = self.persist();
     }
 
     fn persist(&self) -> Result<()> {
@@ -142,7 +179,11 @@ pub(crate) fn persist_private_file(path: &Path, text: &str, kind: &str) -> Resul
             })?;
         }
     }
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let temporary = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        PERSIST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -187,7 +228,19 @@ impl KeyStore for FileKeyStore {
         label: &str,
         scopes: Option<Vec<Permission>>,
     ) -> Result<(String, ApiKeyRecord)> {
-        let result = self.inner.generate(role, label, scopes)?;
+        self.generate_with_expiry(role, label, scopes, None)
+    }
+
+    fn generate_with_expiry(
+        &mut self,
+        role: Role,
+        label: &str,
+        scopes: Option<Vec<Permission>>,
+        expires_at: Option<u64>,
+    ) -> Result<(String, ApiKeyRecord)> {
+        let result = self
+            .inner
+            .generate_with_expiry(role, label, scopes, expires_at)?;
         self.persist()?;
         Ok(result)
     }
@@ -226,7 +279,26 @@ impl KeyStore for FileKeyStore {
     }
 
     fn authenticate(&self, provided: &str) -> Option<Principal> {
-        self.inner.authenticate(provided)
+        let now_secs = current_unix_secs();
+        let principal = self.inner.authenticate_at(provided, now_secs)?;
+        self.persist_last_used_if_due(now_secs);
+        Some(principal)
+    }
+
+    fn authenticate_at(&self, provided: &str, now_secs: u64) -> Option<Principal> {
+        let principal = self.inner.authenticate_at(provided, now_secs)?;
+        self.persist_last_used_if_due(now_secs);
+        Some(principal)
+    }
+
+    fn authenticate_check(
+        &self,
+        provided: &str,
+        now_secs: u64,
+    ) -> std::result::Result<Principal, AuthenticationFailure> {
+        let principal = self.inner.authenticate_check(provided, now_secs)?;
+        self.persist_last_used_if_due(now_secs);
+        Ok(principal)
     }
 
     fn list(&self) -> Vec<ApiKeyRecord> {

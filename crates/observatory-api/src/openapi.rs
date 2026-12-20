@@ -193,6 +193,11 @@ pub fn document() -> Value {
                             "enum": ["viewer", "developer", "maintainer", "admin"]
                         },
                         "label": { "type": "string", "minLength": 1 },
+                        "expires_at": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "description": "Optional expiry timestamp in epoch seconds; must be in the future."
+                        },
                         "scopes": {
                             "type": "array",
                             "items": {
