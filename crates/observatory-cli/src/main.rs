@@ -1236,6 +1236,8 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 webhook_store_path: project
                     .webhook_store_path()
                     .map(std::path::Path::to_path_buf),
+                trusted_proxies: project.trusted_proxies(),
+                security_headers: project.security_headers(),
             };
             let webhooks = match &config.webhook_store_path {
                 Some(path) => observatory_platform::WebhookStore::open(path)?,
@@ -1713,6 +1715,18 @@ fn print_config(config: &observatory_platform::ResolvedConfig) {
     println!(
         "api.cors.allowed_headers: {}",
         config.api.cors.allowed_headers.join(", ")
+    );
+    if config.api.trusted_proxies.is_empty() {
+        println!("api.trusted_proxies: <none>");
+    } else {
+        println!(
+            "api.trusted_proxies: {}",
+            config.api.trusted_proxies.join(", ")
+        );
+    }
+    println!(
+        "api.security_headers.enabled: {}",
+        config.api.security_headers.enabled
     );
     println!("ci.fail_on: {}", config.ci.fail_on.join(", "));
     match &config.audit.enabled {
