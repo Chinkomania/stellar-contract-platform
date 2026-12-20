@@ -82,6 +82,35 @@ cargo run -p observatory-client --example inspect -- \
 The integration tests start a real API instance on an ephemeral loopback port
 and round-trip every endpoint; no public network access is required.
 
+## Go client
+
+`sdks/go` is a standard-library-only Go module for Go 1.21 and newer. It covers
+health, readiness, version, inspect, spec, diff, compatibility, fingerprint, and
+security endpoints with context-aware methods.
+
+```go
+client, err := observatory.NewClient(observatory.Options{
+	BaseURL: "http://127.0.0.1:8080",
+	APIKey:  "sco_<id>_<secret>",
+	Timeout: 10 * time.Second,
+})
+if err != nil {
+	log.Fatal(err)
+}
+
+report, err := client.Inspect(context.Background(), wasm, true)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(report.Wasm.ArtifactSHA256)
+```
+
+`Options.Timeout` defaults to 30 seconds and `Options.MaxResponseBytes` defaults
+to 8 MiB. Non-2xx responses return a typed `*APIError` carrying `StatusCode`,
+`Code`, and `Message`; malformed responses return `*DecodeError`; oversized
+responses return `*ResponseTooLargeError`. Run `go test ./...` and `go vet ./...`
+from `sdks/go`; see `sdks/go/README.md`.
+
 ## TypeScript client
 
 `sdks/typescript` is a dependency-free ESM client for Node 22.18 or newer (Node

@@ -217,6 +217,7 @@ pub const RULE_IDS: &[&str] = &[
     "artifact.no-memory",
     "artifact.oversized-spec",
     "artifact.truncated-report",
+    "artifact.unbounded-memory",
     "event.too-many-prefix-topics",
     "function.duplicate-param",
     "function.empty-name",
@@ -308,6 +309,12 @@ pub const RULE_REGISTRY: &[RuleMetadata] = &[
         default_severity: FindingSeverity::Warn,
         experimental: false,
         description: "Import, export, or custom-section listing was truncated",
+    },
+    RuleMetadata {
+        id: "artifact.unbounded-memory",
+        default_severity: FindingSeverity::Warn,
+        experimental: true,
+        description: "Defined linear memory declares no maximum page limit",
     },
     RuleMetadata {
         id: "event.too-many-prefix-topics",
@@ -517,6 +524,7 @@ pub const EXPERIMENTAL_RULE_IDS: &[&str] = &[
     "artifact.no-contract-spec",
     "artifact.no-memory",
     "artifact.oversized-spec",
+    "artifact.unbounded-memory",
     "function.duplicate-param",
     "interface.empty",
     "interface.no-functions",
@@ -1020,6 +1028,17 @@ pub fn audit_artifact(report: &WasmReport) -> AuditReport {
             experimental: true,
         });
     }
+    for (index, memory) in report.memories.iter().enumerate() {
+        if memory.maximum_pages.is_none() && !memory.memory64 {
+            findings.push(Finding {
+                id: "artifact.unbounded-memory".to_string(),
+                severity: FindingSeverity::Warn,
+                message: format!("defined memory {index} declares no maximum page limit"),
+                path: Some(format!("memory::{index}")),
+                experimental: true,
+            });
+        }
+    }
     if let Some(spec_bytes) = report.contract_spec_bytes {
         if spec_bytes > 4 * 1024 * 1024 {
             findings.push(Finding {
@@ -1190,7 +1209,7 @@ mod tests {
     /// A valid module with a code section, linear memory, and a contract spec.
     fn module_with_code_and_spec(entries: &[ScSpecEntry]) -> Vec<u8> {
         let mut module =
-            wat::parse_str(r#"(module (memory 1) (func (export "hello")))"#).expect("valid wat");
+            wat::parse_str(r#"(module (memory 1 1) (func (export "hello")))"#).expect("valid wat");
         module.extend(custom_section(
             CONTRACT_SPEC_SECTION,
             &encode_spec_entries(entries),
@@ -1381,6 +1400,99 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.id == "artifact.duplicate-metadata-section"));
+    }
+
+    fn inspect_wat(source: &str) -> AuditReport {
+        let wasm = wat::parse_str(source).expect("valid wat");
+        audit_artifact(&observatory_wasm::inspect(&wasm).unwrap())
+    }
+
+    #[test]
+    fn unbounded_memory_is_reported_with_its_index() {
+        let report = inspect_wat("(module (memory 1) (func (export \"hello\")))");
+        let unbounded: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.id == "artifact.unbounded-memory")
+            .collect();
+        assert_eq!(unbounded.len(), 1);
+        assert_eq!(unbounded[0].severity, FindingSeverity::Warn);
+        assert!(unbounded[0].message.contains("memory 0"));
+        assert_eq!(unbounded[0].path.as_deref(), Some("memory::0"));
+        assert!(unbounded[0].experimental);
+    }
+
+    #[test]
+    fn bounded_memory_is_not_reported_as_unbounded() {
+        let report = inspect_wat("(module (memory 1 2) (func (export \"hello\")))");
+        assert!(!report
+            .findings
+            .iter()
+            .any(|finding| finding.id == "artifact.unbounded-memory"));
+    }
+
+    #[test]
+    fn multiple_unbounded_memories_follow_memory_index_order() {
+        let report = inspect_wat("(module (memory 1) (memory 1) (memory 2 4) (memory 0))");
+        let paths: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.id == "artifact.unbounded-memory")
+            .filter_map(|finding| finding.path.as_deref())
+            .collect();
+        assert_eq!(paths, vec!["memory::0", "memory::1", "memory::3"]);
+    }
+
+    #[test]
+    fn absent_and_imported_memories_do_not_trigger_unbounded_rule() {
+        let absent = inspect_wat("(module)");
+        assert!(!absent
+            .findings
+            .iter()
+            .any(|finding| finding.id == "artifact.unbounded-memory"));
+        assert!(absent
+            .findings
+            .iter()
+            .any(|finding| finding.id == "artifact.no-memory"));
+
+        let imported = inspect_wat(r#"(module (import "env" "memory" (memory 1)))"#);
+        assert!(!imported
+            .findings
+            .iter()
+            .any(|finding| finding.id == "artifact.unbounded-memory"));
+    }
+
+    #[test]
+    fn memory64_without_maximum_is_not_double_reported() {
+        let report = inspect_wat("(module (memory i64 1))");
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.id == "artifact.memory64"));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|finding| finding.id == "artifact.unbounded-memory"));
+    }
+
+    #[test]
+    fn unbounded_memory_rule_is_in_sarif_output() {
+        let report = inspect_wat("(module (memory 1))");
+        let document = to_sarif(&report);
+        let rules = document["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .expect("rules array");
+        assert!(rules
+            .iter()
+            .any(|rule| rule["id"] == "artifact.unbounded-memory"));
+        let results = document["runs"][0]["results"]
+            .as_array()
+            .expect("results array");
+        assert!(results
+            .iter()
+            .any(|result| result["ruleId"] == "artifact.unbounded-memory"
+                && result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                    == "memory::0"));
     }
 
     #[test]

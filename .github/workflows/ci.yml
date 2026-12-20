@@ -28,6 +28,20 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  go-sdk:
+    name: Go SDK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdks/go/go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
   openapi:
     name: OpenAPI sync
     runs-on: ubuntu-latest

@@ -1,7 +1,7 @@
 //! Compatibility policy documents.
 //!
-//! A policy document spells out the rules that the `strict` and `lenient`
-//! presets encode. It uses the same file formats and strict validation as the
+//! A policy document spells out the rules that the `strict`, `lenient`, and
+//! `additive` presets encode. It uses the same file formats and strict validation as the
 //! project configuration: unknown fields are rejected so a typo cannot silently
 //! relax a rule.
 

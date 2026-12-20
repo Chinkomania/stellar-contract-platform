@@ -380,6 +380,8 @@ pub enum Policy {
     Strict,
     /// Lenient policy.
     Lenient,
+    /// Additive-only policy: additions compatible, removals/modifications breaking.
+    Additive,
 }
 
 impl Policy {
@@ -389,6 +391,7 @@ impl Policy {
         match self {
             Policy::Strict => "strict",
             Policy::Lenient => "lenient",
+            Policy::Additive => "additive",
         }
     }
 }

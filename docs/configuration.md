@@ -74,7 +74,7 @@ project:
 
 analysis:
   compatibility:
-    policy: strict        # strict | lenient
+    policy: strict        # strict | lenient | additive
 
 rpc:
   endpoint: https://soroban-testnet.stellar.org
@@ -188,7 +188,7 @@ Everything is validated while the file is parsed, before any command runs.
 - `project.network` must be a known network (`public`, `testnet`, or `futurenet`).
 - `rpc.endpoint` must be a valid `https` endpoint (loopback `http` is allowed).
 - A profile key that is not a known network name is an error.
-- A profile `policy` other than `strict` or `lenient` is an error.
+- A profile `policy` other than `strict`, `lenient`, or `additive` is an error.
 - A profile `endpoint` must be a valid `https` endpoint (loopback `http` is allowed).
 - Selecting an unknown profile is an error.
 - An unknown `audit.enabled` or `audit.severity` rule id is an error.
@@ -217,7 +217,8 @@ Everything is validated while the file is parsed, before any command runs.
 - An environment override with an unknown or malformed value is an error naming
   the variable (see [Environment overrides](#environment-overrides)).
 
-`analysis.compatibility.policy` accepts only the `strict` and `lenient` presets.
+`analysis.compatibility.policy` accepts only the `strict`, `lenient`, and
+`additive` presets.
 For individual rule settings, pass a separate policy document to
 `compat --policy-file <FILE>`; see [compatibility.md](compatibility.md).
 

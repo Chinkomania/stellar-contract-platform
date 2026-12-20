@@ -92,13 +92,15 @@ opt-in and offline; there is no live network path in the unit test suite.
 Diff two contract interfaces. Changes are classified as breaking,
 non-breaking, or informational. Always exits `0`.
 
-### `compat <OLD> <NEW> [--policy strict|lenient] [--policy-file <FILE>]`
+### `compat <OLD> <NEW> [--policy strict|lenient|additive] [--policy-file <FILE>]`
 
-Assess compatibility under a documented policy. Exits `6` when incompatible.
+Assess compatibility under a documented policy. `additive` accepts new
+functions, types, and events and treats removals/modifications as breaking.
+Exits `6` when incompatible.
 `--policy-file` loads explicit rules from a `.yml`, `.yaml`, `.toml`, or `.json`
 document; see [compatibility.md](compatibility.md). The GitHub Action exposes
 `policy-file` (forwarded as `--policy-file`) and `failure-threshold`
-(`strict` or `lenient`, forwarded as `--policy`) for this command; see
+(`strict`, `lenient`, or `additive`, forwarded as `--policy`) for this command; see
 [ci.md](ci.md#github-action).
 
 ### `fingerprint <WASM>`

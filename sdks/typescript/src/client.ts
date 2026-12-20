@@ -63,7 +63,7 @@ export const DEFAULT_RETRY_MAX_AFTER_MS = 30_000;
 export const MAX_RETRY_ATTEMPTS = 10;
 
 /** Compatibility policy accepted by the compatibility endpoint. */
-export type Policy = "strict" | "lenient";
+export type Policy = "strict" | "lenient" | "additive";
 
 export interface RetryOptions {
   /** Total attempts including the first; 1-10, defaults to 3. */
