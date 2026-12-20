@@ -24,9 +24,10 @@ pub mod webhook_delivery;
 pub use audit::{AuditEvent, AuditLog};
 pub use auth::{ApiKeyRecord, ApiKeyStore, KeyStore, Principal};
 pub use config::{
-    canonical_security_header_name, AuditConfig, CorsConfig, IpCidr, NetworkProfile,
-    PlatformConfig, SecurityHeadersConfig, TrustedProxyConfig, ALLOWED_SECURITY_HEADER_NAMES,
-    DEFAULT_SECURITY_HEADERS,
+    canonical_security_header_name, is_known_api_route_key, normalize_api_route_key,
+    validate_api_route_keys, AuditConfig, CorsConfig, IpCidr, NetworkProfile, PlatformConfig,
+    SecurityHeadersConfig, TrustedProxyConfig, ALLOWED_SECURITY_HEADER_NAMES, API_PREFIX,
+    API_ROUTES, DEFAULT_SECURITY_HEADERS, ERRORS_PATH, METRICS_PATH,
 };
 pub use jobs::{Job, JobQueue, JobState};
 pub use observatory_compat::CompatibilityPolicy;

@@ -49,6 +49,69 @@ fn inspect_reports_contract_spec() {
 }
 
 #[test]
+fn stdin_inspect_and_fingerprint_match_file_input() {
+    let module = module_with_spec(&contract_entries());
+    let file = write_temp(&module, ".wasm");
+    let path = file.path().to_str().unwrap();
+
+    for command in ["inspect", "fingerprint"] {
+        let from_path = binary()
+            .args([command, path, "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let from_stdin = binary()
+            .args([command, "-", "--json"])
+            .write_stdin(module.clone())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        assert_eq!(from_path, from_stdin, "stdin must match file for {command}");
+    }
+}
+
+#[test]
+fn oversized_stdin_is_rejected_at_the_limit() {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!("stellar-contract-platform"))
+        .args(["inspect", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn binary");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let chunk = vec![0u8; 1024 * 1024];
+        let mut written = 0;
+        while written <= observatory_core::limits::MAX_WASM_BYTES {
+            if stdin.write_all(&chunk).is_err() {
+                break;
+            }
+            written += chunk.len();
+        }
+    }
+    let output = child.wait_with_output().expect("wait for binary");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stdin"), "{stderr}");
+    assert!(stderr.contains("byte limit"), "{stderr}");
+}
+
+#[test]
+fn diff_rejects_stdin_on_both_sides() {
+    binary()
+        .args(["diff", "-", "-"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("stdin"));
+}
+
+#[test]
 fn inspect_dumps_a_custom_section_and_reports_absence() {
     let module = observatory_testutil::module_with_custom_section("hello", &[9, 8, 7]);
     let file = write_temp(&module, ".wasm");
@@ -1474,6 +1537,27 @@ fn config_show_reports_defaults_without_a_config_file() {
     assert!(data["profile"].is_null());
     assert!(data["rpc"]["endpoint"].is_null());
     assert_eq!(data["api"]["rate_limit"]["limit"], 120);
+}
+
+#[test]
+fn api_serve_rejects_unknown_route_limit_keys() {
+    let file = write_temp(
+        b"api:\n  route_limits:\n    /api/v1/contracts/inspct:\n      limit: 1\n      window_secs: 60\n",
+        ".yml",
+    );
+    binary()
+        .args([
+            "api",
+            "serve",
+            "--config",
+            file.path().to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("/api/v1/contracts/inspct"))
+        .stderr(predicate::str::contains("valid routes"));
 }
 
 #[test]

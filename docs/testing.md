@@ -126,7 +126,7 @@ cargo bench -p observatory-wasm -- --test
 ## Fuzzing
 
 `fuzz/` is a separate `cargo-fuzz` crate and is deliberately **not** a workspace
-member, so the stable workspace gate never needs nightly. Three targets run
+member, so the stable workspace gate never needs nightly. Four targets run
 against untrusted bytes:
 
 - `spec_parse` feeds arbitrary bytes to `observatory_spec::parse`.
@@ -137,10 +137,16 @@ against untrusted bytes:
   counts, and type nesting depth, then runs `observatory_diff::diff` and
   `observatory_compat::assess` under the strict and lenient policies. It only
   asserts deterministic, panic-free completion.
+- `event_parse` feeds bounded base64 `ContractEvent` XDR input (capped at
+  `MAX_EVENT_XDR_BYTES` plus envelope headroom) to
+  `observatory_events::parse_contract_event_xdr`; successful records are passed
+  through a representative `EventFilter`. Parser errors are ignored without
+  printing input contents, and the size limit is enforced while decoding.
 
 Small seed corpora live in `fuzz/corpus/spec_parse/`,
-`fuzz/corpus/wasm_inspect/`, and `fuzz/corpus/interface_diff/` (empty, deeply
-nested types, malformed bytes, and a representative pair).
+`fuzz/corpus/wasm_inspect/`, `fuzz/corpus/interface_diff/` (empty, deeply
+nested types, malformed bytes, and a representative pair), and
+`fuzz/corpus/event_parse/` (raw contract event fixtures).
 
 ```bash
 cargo install cargo-fuzz
@@ -148,10 +154,11 @@ rustup toolchain install nightly
 cargo fuzz run spec_parse
 cargo fuzz run wasm_inspect
 cargo fuzz run interface_diff
+cargo fuzz run event_parse
 ```
 
 The scheduled `Fuzz smoke` workflow (daily at 03:41 UTC, plus manual dispatch)
-builds and runs all three targets on a pinned nightly (`nightly-2026-11-20`) and
+builds and runs all four targets on a pinned nightly (`nightly-2026-11-20`) and
 `cargo-fuzz@0.13.2` for 60 seconds each. It writes a per-target job summary,
 uploads any crashes under `fuzz/artifacts/<target>`, and fails the job whenever
 a crash artifact is present, including when the smoke run itself already failed.

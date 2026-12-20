@@ -117,7 +117,7 @@ window_secs = 60
 | `analysis.compatibility.policy` | Default policy for `compat` when `--policy` is omitted. |
 | `api.require_auth` | Default authentication requirement for `api serve`. |
 | `api.rate_limit` | Default rate limit for `api serve`. |
-| `api.route_limits` | Per-route rate-limit overrides, keyed by exact request path. Unlisted routes use `api.rate_limit`. |
+| `api.route_limits` | Per-route rate-limit overrides, keyed by API route pattern. Keys may be written as `/api/v1/contracts/inspect`, `/contracts/inspect`, or `contracts/inspect`, with an optional trailing slash; `{id}` placeholders match one path segment. Unlisted routes use `api.rate_limit`. |
 | `api.cors` | Cross-origin allow-list for `api serve`; empty denies all origins. |
 | `api.trusted_proxies.cidrs` | IP addresses or CIDR ranges of reverse proxies whose `X-Forwarded-For` header is trusted. Empty by default: forwarding headers are ignored and the socket peer address is used. Only used for diagnostics and rate-limit keys, never authorization. |
 | `api.security_headers` | Defensive response headers. Defaults are enabled: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. `enabled: false` disables all of them, `disabled` omits named defaults, and `headers` adds or overrides headers from the allowed defensive set (`X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control`, `X-Frame-Options`, `Content-Security-Policy`, `Permissions-Policy`, `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`). |
@@ -166,6 +166,12 @@ Everything is validated while the file is parsed, before any command runs.
   emitted once each: configured values override defaults, and existing CORS
   headers are preserved without duplication. Security headers apply to every
   API response, including errors and CORS preflight (`OPTIONS`) responses.
+- An `api.route_limits` key that does not match a known API route is an error
+  naming every unknown key and listing the valid routes. Accepted key forms are
+  `/api/v1/<route>`, `/<route>`, and `<route>`; the `/api/v1` prefix and leading
+  or trailing slashes are optional, and configured forms are normalized before
+  matching requests. Configurations that already use canonical
+  `/api/v1/...` route keys load unchanged.
 - An unsupported file extension is an unsupported-feature error (exit code `5`).
 
 `analysis.compatibility.policy` accepts only the `strict` and `lenient` presets.

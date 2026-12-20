@@ -33,6 +33,14 @@ inputs:
     description: Local path to the observatory-cli crate. Skips the git install when set.
     required: false
     default: ""
+  policy-file:
+    description: Path to a compatibility policy document inside the workspace (.yml, .yaml, .toml, or .json). Supported by compat only.
+    required: false
+    default: ""
+  failure-threshold:
+    description: "Compatibility failure threshold for compat: strict or lenient (forwarded as --policy). Empty keeps the project/default policy; cannot be combined with policy-file."
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -72,9 +80,38 @@ runs:
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_REPORT: ${{ inputs.report }}
         INPUT_SECURITY: ${{ inputs.security }}
+        INPUT_POLICY_FILE: ${{ inputs['policy-file'] }}
+        INPUT_FAILURE_THRESHOLD: ${{ inputs['failure-threshold'] }}
       run: |
         set -uo pipefail
         report="${INPUT_REPORT:-observatory-report.json}"
+        POLICY_PATH=""
+        resolve_policy_file() {
+          local raw="$1"
+          local workspace="${GITHUB_WORKSPACE:-$PWD}"
+          local ws_real candidate resolved
+          if ! ws_real=$(cd "$workspace" && pwd -P); then
+            echo "::error::cannot resolve workspace directory '$workspace'" >&2
+            return 1
+          fi
+          candidate="$raw"
+          case "$candidate" in
+            /*) ;;
+            *) candidate="$workspace/$candidate" ;;
+          esac
+          if ! resolved=$(realpath -- "$candidate" 2>/dev/null) || [ ! -f "$resolved" ]; then
+            echo "::error::policy-file '$raw' does not exist in the workspace" >&2
+            return 1
+          fi
+          case "$resolved" in
+            "$ws_real"/*) ;;
+            *)
+              echo "::error::policy-file '$raw' must resolve inside the workspace" >&2
+              return 1
+              ;;
+          esac
+          POLICY_PATH="$resolved"
+        }
         publish_summary() {
           local code="$1"
           local report_path="$2"
@@ -104,12 +141,22 @@ runs:
         }
         case "$INPUT_COMMAND" in
           inspect)
+            if [ -n "$INPUT_POLICY_FILE" ] || [ -n "$INPUT_FAILURE_THRESHOLD" ]; then
+              echo "::error::policy-file and failure-threshold are only supported for compat" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
             args=(inspect "$INPUT_WASM" --json)
             if [ "$INPUT_SECURITY" = "true" ]; then
               args+=(--security)
             fi
             ;;
           diff)
+            if [ -n "$INPUT_POLICY_FILE" ] || [ -n "$INPUT_FAILURE_THRESHOLD" ]; then
+              echo "::error::policy-file and failure-threshold are only supported for compat" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
             if [ -z "$INPUT_BASELINE" ]; then
               echo "::error::baseline is required for diff"
               publish_summary 2 ""
@@ -123,7 +170,30 @@ runs:
               publish_summary 2 ""
               exit 2
             fi
+            case "$INPUT_FAILURE_THRESHOLD" in
+              ""|strict|lenient) ;;
+              *)
+                echo "::error::failure-threshold must be strict or lenient" >&2
+                publish_summary 2 ""
+                exit 2
+                ;;
+            esac
+            if [ -n "$INPUT_POLICY_FILE" ] && [ -n "$INPUT_FAILURE_THRESHOLD" ]; then
+              echo "::error::policy-file and failure-threshold cannot be combined; the policy document defines the rules" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
             args=(compat "$INPUT_BASELINE" "$INPUT_WASM" --json)
+            if [ -n "$INPUT_POLICY_FILE" ]; then
+              if ! resolve_policy_file "$INPUT_POLICY_FILE"; then
+                publish_summary 2 ""
+                exit 2
+              fi
+              args+=(--policy-file "$POLICY_PATH")
+            fi
+            if [ -n "$INPUT_FAILURE_THRESHOLD" ]; then
+              args+=(--policy "$INPUT_FAILURE_THRESHOLD")
+            fi
             ;;
           *)
             echo "::error::unsupported command '$INPUT_COMMAND'; expected inspect, diff, or compat"

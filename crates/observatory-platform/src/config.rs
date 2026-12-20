@@ -12,6 +12,118 @@ use crate::ratelimit::RateLimitConfig;
 
 pub use observatory_audit::AuditConfig;
 
+/// The API version prefix.
+pub const API_PREFIX: &str = "/api/v1";
+
+/// The Prometheus metrics endpoint path.
+pub const METRICS_PATH: &str = "/api/v1/metrics";
+
+/// The machine-readable error catalog endpoint path.
+pub const ERRORS_PATH: &str = "/api/v1/errors";
+
+/// The declared API routes: `(method, path)`.
+///
+/// This is the single route table shared by the API router and configuration
+/// validation; the API crate re-exports it as `ROUTES`.
+pub const API_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/api/v1/health"),
+    ("GET", "/api/v1/readiness"),
+    ("GET", "/api/v1/version"),
+    ("GET", METRICS_PATH),
+    ("GET", ERRORS_PATH),
+    ("POST", "/api/v1/contracts/inspect"),
+    ("POST", "/api/v1/contracts/spec"),
+    ("POST", "/api/v1/contracts/diff"),
+    ("POST", "/api/v1/contracts/compatibility"),
+    ("POST", "/api/v1/contracts/fingerprint"),
+    ("POST", "/api/v1/contracts/security"),
+    ("POST", "/api/v1/contracts/events"),
+    ("POST", "/api/v1/jobs"),
+    ("GET", "/api/v1/jobs"),
+    ("POST", "/api/v1/jobs/cancel"),
+    ("GET", "/api/v1/audit/events"),
+    ("POST", "/api/v1/keys"),
+    ("GET", "/api/v1/keys"),
+    ("DELETE", "/api/v1/keys/{id}"),
+    ("POST", "/api/v1/webhooks"),
+    ("GET", "/api/v1/webhooks"),
+    ("GET", "/api/v1/webhooks/{id}"),
+    ("PATCH", "/api/v1/webhooks/{id}"),
+    ("DELETE", "/api/v1/webhooks/{id}"),
+];
+
+/// Normalize a configured route-limit key to its canonical `/api/v1/...` form.
+///
+/// Leading and trailing slashes are optional, and the `/api/v1` prefix may be
+/// omitted: `contracts/inspect`, `/contracts/inspect/`, and
+/// `/api/v1/contracts/inspect/` all normalize to `/api/v1/contracts/inspect`.
+#[must_use]
+pub fn normalize_api_route_key(key: &str) -> String {
+    let trimmed = key.trim().trim_end_matches('/');
+    let with_leading = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    if with_leading == API_PREFIX || with_leading.starts_with(&format!("{API_PREFIX}/")) {
+        with_leading
+    } else {
+        format!("{API_PREFIX}{with_leading}")
+    }
+}
+
+/// Whether a configured route-limit key names a declared API route.
+#[must_use]
+pub fn is_known_api_route_key(key: &str) -> bool {
+    let normalized = normalize_api_route_key(key);
+    API_ROUTES.iter().any(|(_, path)| *path == normalized)
+}
+
+/// Reject configured route-limit keys that do not match any declared API route.
+pub fn validate_api_route_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let invalid: Vec<&str> = keys
+        .into_iter()
+        .filter(|key| !is_known_api_route_key(key))
+        .collect();
+    if invalid.is_empty() {
+        return Ok(());
+    }
+    let mut valid: Vec<&str> = Vec::new();
+    for (_, path) in API_ROUTES {
+        if !valid.contains(path) {
+            valid.push(path);
+        }
+    }
+    let invalid = invalid
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ObservatoryError::invalid(format!(
+        "unknown api.route_limits key(s): {invalid}; accepted forms are `/api/v1/<route>`, `/<route>`, or `<route>` (leading/trailing slashes optional); valid routes: {}",
+        valid.join(", ")
+    )))
+}
+
+/// Whether a configured route key (possibly a `{param}` pattern) matches a path.
+fn api_route_matches(pattern: &str, path: &str) -> bool {
+    let pattern = normalize_api_route_key(pattern);
+    let path = normalize_api_route_key(path);
+    if pattern == path {
+        return true;
+    }
+    let pattern_segments: Vec<&str> = pattern.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    pattern_segments.len() == path_segments.len()
+        && pattern_segments
+            .iter()
+            .zip(&path_segments)
+            .all(|(expected, actual)| {
+                (expected.starts_with('{') && expected.ends_with('}') && !actual.is_empty())
+                    || expected == actual
+            })
+}
+
 /// Configuration for the platform/API layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,9 +134,10 @@ pub struct PlatformConfig {
     /// Default rate limit applied to any route without an override.
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
-    /// Optional per-route limits, keyed by exact request path.
+    /// Optional per-route limits, keyed by API route pattern.
     ///
-    /// A route not listed here falls back to [PlatformConfig::rate_limit].
+    /// Keys may omit the `/api/v1` prefix and optional leading/trailing
+    /// slashes. A route not listed here falls back to [PlatformConfig::rate_limit].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_limits: BTreeMap<String, RateLimitConfig>,
     /// Cross-origin resource sharing policy. Denies all origins by default.
@@ -412,17 +525,25 @@ impl PlatformConfig {
         })?;
         config.trusted_proxies.validate()?;
         config.security_headers.validate()?;
+        validate_api_route_keys(config.route_limits.keys().map(String::as_str))?;
         Ok(config)
     }
 
     /// The effective limit for path.
     ///
-    /// Exact-path overrides win; otherwise the global default applies.
+    /// Exact-path overrides win, then matching `{param}` route patterns;
+    /// otherwise the global default applies. Keys and paths are normalized to
+    /// `/api/v1/...` form so documented key forms enforce the same limit.
     #[must_use]
     pub fn rate_limit_for(&self, path: &str) -> RateLimitConfig {
+        let path = normalize_api_route_key(path);
+        if let Some(limit) = self.route_limits.get(&path) {
+            return *limit;
+        }
         self.route_limits
-            .get(path)
-            .copied()
+            .iter()
+            .find(|(pattern, _)| api_route_matches(pattern, &path))
+            .map(|(_, limit)| *limit)
             .unwrap_or(self.rate_limit)
     }
 }
@@ -661,6 +782,65 @@ mod tests {
         }))
         .unwrap();
         assert!(config.security_headers.effective_headers().is_empty());
+    }
+
+    #[test]
+    fn validates_route_limit_keys_with_documented_forms() {
+        for key in [
+            "/api/v1/contracts/inspect",
+            "contracts/inspect",
+            "/contracts/inspect",
+            "/api/v1/contracts/inspect/",
+            "contracts/inspect/",
+            "/api/v1/webhooks/{id}",
+        ] {
+            validate_api_route_keys([key]).unwrap_or_else(|error| panic!("{key}: {error}"));
+        }
+        assert_eq!(
+            normalize_api_route_key("contracts/inspect/"),
+            "/api/v1/contracts/inspect"
+        );
+        assert_eq!(
+            normalize_api_route_key("/api/v1/webhooks/{id}"),
+            "/api/v1/webhooks/{id}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_route_limit_keys_naming_all_of_them() {
+        let error = validate_api_route_keys([
+            "/api/v1/contracts/inspct",
+            "contracts/inspect/extra",
+            "/api/v1/contracts/inspect",
+        ])
+        .unwrap_err();
+        assert!(matches!(error, ObservatoryError::InvalidInput(_)));
+        let message = error.to_string();
+        assert!(message.contains("/api/v1/contracts/inspct"), "{message}");
+        assert!(message.contains("contracts/inspect/extra"), "{message}");
+        assert!(message.contains("valid routes:"), "{message}");
+        assert!(message.contains("/api/v1/contracts/inspect"), "{message}");
+    }
+
+    #[test]
+    fn platform_config_rejects_unknown_route_limits_and_enforces_forms() {
+        let error = PlatformConfig::from_json(&json!({
+            "route_limits": { "/api/v1/contracts/inspct": { "limit": 1, "window_secs": 60 } }
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("/api/v1/contracts/inspct"));
+
+        let config = PlatformConfig::from_json(&json!({
+            "rate_limit": { "limit": 100, "window_secs": 60 },
+            "route_limits": {
+                "contracts/inspect/": { "limit": 1, "window_secs": 60 },
+                "/webhooks/{id}/": { "limit": 2, "window_secs": 60 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.rate_limit_for("/api/v1/contracts/inspect").limit, 1);
+        assert_eq!(config.rate_limit_for("/api/v1/webhooks/abc").limit, 2);
+        assert_eq!(config.rate_limit_for("/api/v1/health").limit, 100);
     }
 
     #[test]
