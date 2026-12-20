@@ -207,6 +207,20 @@ The repository workflow `.github/workflows/observatory-action.yml` exercises all
 three commands against the demo fixtures, including policy-file and
 failure-threshold compat runs and missing-policy validation.
 
+## GitLab CI
+
+A ready-to-adapt GitLab pipeline lives in
+[`examples/gitlab-ci.yml`](examples/gitlab-ci.yml), documented in
+[`examples/README.md`](examples/README.md). It builds the CLI from a pinned ref
+with a Rust cache, runs `inspect --security` (SARIF and JSON), `diff`, `compat
+--policy-file`, and `verify artifact` on merge requests, the default branch, and
+tags, and retains the JSON/SARIF reports for 30 days. The companion
+[`examples/compatibility-policy.yml`](examples/compatibility-policy.yml) and
+[`examples/rpc-fixture.json`](examples/rpc-fixture.json) let the example run
+against the repository fixtures; replace the pipeline variables with your WASM
+artifacts, policy, contract id, and fixture. The commands need no credentials;
+do not hard-code secrets in CI configuration.
+
 ## Dependency deny policy
 
 `deny.toml` runs `cargo-deny` on every pull request (see the

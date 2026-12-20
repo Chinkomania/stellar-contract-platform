@@ -11,20 +11,23 @@ use std::sync::RwLock;
 
 use observatory_core::error::redact_secrets;
 use observatory_core::hash::sha256_hex;
-use observatory_core::{ObservatoryError, Result as CoreResult, SCHEMA_VERSION, TOOL_NAME};
+use observatory_core::{
+    Network, ObservatoryError, Result as CoreResult, SCHEMA_VERSION, TOOL_NAME,
+};
 use observatory_output::report;
 use observatory_platform::{
     authorize_with_scopes, validate_scopes, ApiKeyRecord, ApiKeyStore, AuditEvent, AuditLog,
     CompatibilityPolicy, JobQueue, KeyStore, Observatory, Permission, PlatformConfig, Principal,
     RateLimiter, Role, WebhookEvent, WebhookStore,
 };
+use observatory_rpc::{Endpoint, MockTransport, RpcClient};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::dto::{
     decode_wasm, CancelJobRequest, CompatibilityRequest, CreateJobRequest, CreateKeyRequest,
     CreateWebhookRequest, DiffRequest, EventsRequest, InspectRequest, UpdateWebhookRequest,
-    WasmRequest,
+    VerifyRequest, WasmRequest,
 };
 use crate::errors::entry as error_entry;
 use crate::http::{Request, Response};
@@ -825,6 +828,30 @@ impl Api {
                     .map_err(ApiError::from)?;
                 Ok(response(200, "events", &events))
             }
+            ("POST", "/api/v1/contracts/verify") => {
+                self.require(principal, Permission::RunAnalysis)?;
+                let body: VerifyRequest = parse_json(request)?;
+                let contract_id = body.contract_id.trim();
+                validate_contract_id(contract_id).map_err(ApiError::from)?;
+                let network: Network = body.network.trim().parse().map_err(ApiError::from)?;
+                let endpoint = Endpoint::parse(&body.endpoint).map_err(ApiError::from)?;
+                let wasm = decode_wasm(&body.wasm_base64).map_err(ApiError::from)?;
+                // No server-initiated requests until SSRF protections exist:
+                // verification runs only through an explicit offline fixture.
+                let fixture = body.rpc_fixture.as_ref().ok_or_else(|| {
+                    ApiError::new(
+                        "unsupported",
+                        "live RPC verification is not enabled; supply rpc_fixture for offline verification",
+                    )
+                })?;
+                let transport = MockTransport::from_json(fixture).map_err(ApiError::from)?;
+                let client = RpcClient::new(endpoint, transport);
+                let result = self
+                    .observatory
+                    .verify(&wasm, &client, contract_id, network.name())
+                    .map_err(ApiError::from)?;
+                Ok(response(200, "verify", &result))
+            }
             ("POST", "/api/v1/jobs") => {
                 self.require(principal, Permission::RunAnalysis)?;
                 let body: CreateJobRequest = parse_json(request)?;
@@ -999,6 +1026,20 @@ impl Api {
     }
 }
 
+fn validate_contract_id(contract_id: &str) -> CoreResult<()> {
+    if contract_id.is_empty() {
+        return Err(ObservatoryError::invalid("contract id must not be empty"));
+    }
+    let parsed = stellar_strkey::Strkey::from_string(contract_id)
+        .map_err(|error| ObservatoryError::invalid(format!("invalid contract id: {error}")))?;
+    if !matches!(parsed, stellar_strkey::Strkey::Contract(_)) {
+        return Err(ObservatoryError::invalid(
+            "contract id must be a C... StrKey",
+        ));
+    }
+    Ok(())
+}
+
 fn method_not_allowed() -> ApiError {
     ApiError::new("method_not_allowed", "method not allowed for this path")
 }
@@ -1069,6 +1110,7 @@ fn normalize_route(path: &str) -> &'static str {
         "/api/v1/contracts/fingerprint" => "/api/v1/contracts/fingerprint",
         "/api/v1/contracts/security" => "/api/v1/contracts/security",
         "/api/v1/contracts/events" => "/api/v1/contracts/events",
+        "/api/v1/contracts/verify" => "/api/v1/contracts/verify",
         "/api/v1/jobs" => "/api/v1/jobs",
         "/api/v1/jobs/cancel" => "/api/v1/jobs/cancel",
         "/api/v1/audit/events" => "/api/v1/audit/events",
@@ -1137,6 +1179,8 @@ fn error_response(error: &ApiError) -> Response {
     let body = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
         "kind": "error",
+        "tool": TOOL_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
         "code": error.code,
         "message": error.message,
     });
@@ -1672,6 +1716,195 @@ mod tests {
             headers: BTreeMap::new(),
             body: Vec::new(),
         }
+    }
+
+    fn verify_instance_fixture(hash: [u8; 32]) -> Value {
+        use stellar_xdr::{
+            ContractDataDurability, ContractDataEntry, ContractExecutable, ContractId,
+            ExtensionPoint, Hash, LedgerEntryData, Limits, ScAddress, ScContractInstance, ScVal,
+            WriteXdr,
+        };
+        let data = LedgerEntryData::ContractData(ContractDataEntry {
+            ext: ExtensionPoint::V0,
+            contract: ScAddress::Contract(ContractId(Hash([9u8; 32]))),
+            key: ScVal::LedgerKeyContractInstance,
+            durability: ContractDataDurability::Persistent,
+            val: ScVal::ContractInstance(ScContractInstance {
+                executable: ContractExecutable::Wasm(Hash(hash)),
+                storage: None,
+            }),
+        });
+        serde_json::json!({
+            "getLedgerEntries": {
+                "entries": [{
+                    "key": "k",
+                    "xdr": data.to_xdr_base64(Limits::none()).unwrap()
+                }]
+            }
+        })
+    }
+
+    fn local_wasm_hash(wasm_base64: &str) -> [u8; 32] {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(wasm_base64)
+            .unwrap();
+        let hex = observatory_core::hash::sha256_hex(&bytes);
+        let mut out = [0u8; 32];
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+
+    fn verify_body(wasm: &str, contract_id: &str, fixture: Value) -> Value {
+        serde_json::json!({
+            "wasm_base64": wasm,
+            "contract_id": contract_id,
+            "network": "testnet",
+            "endpoint": "https://soroban-testnet.stellar.org",
+            "rpc_fixture": fixture,
+        })
+    }
+
+    #[test]
+    fn verify_endpoint_reports_match_mismatch_and_insufficient_data() {
+        let (api, key) = api_with_developer();
+        let wasm = contract();
+        let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+        let hash = local_wasm_hash(&wasm);
+
+        let matched = api.handle(
+            &with_key(
+                post(
+                    "/api/v1/contracts/verify",
+                    verify_body(&wasm, &contract_id, verify_instance_fixture(hash)),
+                ),
+                &key,
+            ),
+            "ip",
+            0,
+        );
+        assert_eq!(matched.status, 200);
+        let body: Value = serde_json::from_slice(&matched.body).unwrap();
+        assert_eq!(body["kind"], "verify");
+        assert_eq!(body["data"]["status"], "MATCH");
+        assert_eq!(body["data"]["contract_id"], contract_id);
+        assert_eq!(body["data"]["network"], "testnet");
+        assert_eq!(body["data"]["local_wasm_hash"].as_str().unwrap().len(), 64);
+        assert!(body["data"]["detail"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+
+        let mismatched = api.handle(
+            &with_key(
+                post(
+                    "/api/v1/contracts/verify",
+                    verify_body(&wasm, &contract_id, verify_instance_fixture([7u8; 32])),
+                ),
+                &key,
+            ),
+            "ip",
+            1,
+        );
+        assert_eq!(mismatched.status, 200);
+        let body: Value = serde_json::from_slice(&mismatched.body).unwrap();
+        assert_eq!(body["data"]["status"], "MISMATCH");
+        assert!(body["data"]["deployed_wasm_hash"].is_string());
+
+        let empty_fixture = serde_json::json!({ "getLedgerEntries": { "entries": [] } });
+        let insufficient = api.handle(
+            &with_key(
+                post(
+                    "/api/v1/contracts/verify",
+                    verify_body(&wasm, &contract_id, empty_fixture),
+                ),
+                &key,
+            ),
+            "ip",
+            2,
+        );
+        assert_eq!(insufficient.status, 200);
+        let body: Value = serde_json::from_slice(&insufficient.body).unwrap();
+        assert_eq!(body["data"]["status"], "INSUFFICIENT_DATA");
+        assert!(body["data"]["deployed_wasm_hash"].is_null());
+        assert!(body["data"]["detail"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+    }
+
+    #[test]
+    fn verify_endpoint_rejects_invalid_contract_ids_and_inputs() {
+        let (api, key) = api_with_developer();
+        let wasm = contract();
+        let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+        let account_id = format!("G{}", &contract_id[1..]);
+        let fixture = verify_instance_fixture([7u8; 32]);
+
+        for bad_id in ["", "not-a-contract", account_id.as_str()] {
+            let response = api.handle(
+                &with_key(
+                    post(
+                        "/api/v1/contracts/verify",
+                        verify_body(&wasm, bad_id, fixture.clone()),
+                    ),
+                    &key,
+                ),
+                "ip",
+                0,
+            );
+            assert_eq!(response.status, 400, "contract id {bad_id:?}");
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["code"], "invalid_input");
+        }
+
+        let mut missing_network = verify_body(&wasm, &contract_id, fixture.clone());
+        missing_network.as_object_mut().unwrap().remove("network");
+        let response = api.handle(
+            &with_key(post("/api/v1/contracts/verify", missing_network), &key),
+            "ip",
+            0,
+        );
+        assert_eq!(response.status, 400);
+
+        let mut unknown_network = verify_body(&wasm, &contract_id, fixture.clone());
+        unknown_network["network"] = serde_json::json!("devnet");
+        let response = api.handle(
+            &with_key(post("/api/v1/contracts/verify", unknown_network), &key),
+            "ip",
+            0,
+        );
+        assert_eq!(response.status, 400);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "invalid_input");
+
+        for endpoint in [
+            "http://example.org",
+            "https://user:secret@example.org",
+            "not-a-url",
+        ] {
+            let mut bad_endpoint = verify_body(&wasm, &contract_id, fixture.clone());
+            bad_endpoint["endpoint"] = serde_json::json!(endpoint);
+            let response = api.handle(
+                &with_key(post("/api/v1/contracts/verify", bad_endpoint), &key),
+                "ip",
+                0,
+            );
+            assert_eq!(response.status, 400, "endpoint {endpoint:?}");
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["code"], "invalid_input");
+        }
+
+        let mut no_fixture = verify_body(&wasm, &contract_id, fixture);
+        no_fixture.as_object_mut().unwrap().remove("rpc_fixture");
+        let response = api.handle(
+            &with_key(post("/api/v1/contracts/verify", no_fixture), &key),
+            "ip",
+            0,
+        );
+        assert_eq!(response.status, 422);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "unsupported");
+        assert_eq!(body["kind"], "error");
     }
 
     fn events_fixture() -> Value {

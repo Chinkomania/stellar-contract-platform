@@ -38,6 +38,7 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/contracts/fingerprint"),
     ("POST", "/api/v1/contracts/security"),
     ("POST", "/api/v1/contracts/events"),
+    ("POST", "/api/v1/contracts/verify"),
     ("POST", "/api/v1/jobs"),
     ("GET", "/api/v1/jobs"),
     ("POST", "/api/v1/jobs/cancel"),

@@ -75,9 +75,12 @@ rendered for functions and types, and for the type and per-field/case members
 printed by `--type`. Documentation is omitted when empty; nothing is invented.
 The `--json` output is unchanged.
 
-### `events [<FILE>] [--rpc-fixture <FILE>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--limit <N>]`
+### `events [<FILE>] [--rpc-fixture <FILE>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>]`
 
-Decodes an event fixture and filters it. `--limit` is applied last.
+Decodes an event fixture and filters it. `--from-ledger` and `--to-ledger` are
+inclusive ledger-sequence bounds; events without a ledger are excluded when
+either bound is set. The range is validated (`from <= to`); an inverted range
+is an invalid-input error (exit code `2`). `--limit` is applied last.
 
 `--rpc-fixture` instead reads a mock `getEvents` JSON-RPC fixture and paginates
 it offline: provide a `{ "__sequence": [page1, page2, ...] }` fixture where each
@@ -253,7 +256,15 @@ Every `--json` report has the shape:
 }
 ```
 
-Errors serialize as `{ "schema_version", "kind": "error", "code", "message" }`.
+Every report carries producer metadata: `schema_version` (envelope contract),
+`kind` (report shape), `tool` (producing tool name), and `version` (producing
+package version). The library exposes `report_with_version` /
+`ErrorReport::from_error_with_version` so callers and tests can inject a
+controlled version.
+
+Errors serialize as `{ "schema_version", "kind", "tool", "version", "code", "message" }`.
+Older error reports without `tool`/`version` remain valid against the schema,
+and parsers that ignore unknown fields keep working.
 
 ## Batch verification
 

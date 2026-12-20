@@ -109,6 +109,33 @@ fn diff_rejects_stdin_on_both_sides() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("stdin"));
+    }
+
+#[test]
+fn json_reports_include_producer_metadata_without_changing_data() {
+    let output = binary()
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    assert!(output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["schema_version"], "1.0");
+    assert_eq!(document["kind"], "doctor");
+    assert_eq!(document["tool"], "stellar-contract-platform");
+    assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(document["data"]["tool"], "stellar-contract-platform");
+
+    let error = binary()
+        .args(["inspect", "definitely-missing.wasm", "--json"])
+        .output()
+        .expect("run missing inspect");
+    assert_eq!(error.status.code(), Some(3));
+    let document: serde_json::Value = serde_json::from_slice(&error.stdout).unwrap();
+    assert_eq!(document["schema_version"], "1.0");
+    assert_eq!(document["kind"], "error");
+    assert_eq!(document["tool"], "stellar-contract-platform");
+    assert_eq!(document["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(document["code"], "io");
 }
 
 #[test]
@@ -452,6 +479,77 @@ fn events_accepts_structured_topic_filters() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("malformed topic filter"));
+}
+
+#[test]
+fn events_filters_by_inclusive_ledger_range() {
+    use stellar_xdr::{Limits, ScSymbol, StringM, WriteXdr};
+    let topic = stellar_xdr::ScVal::Symbol(ScSymbol(StringM::try_from("transfer").unwrap()))
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+    let fixture = format!(
+        r#"{{"events":[
+            {{"ledger":10,"type":"contract","topics":["{topic}"],"data":null}},
+            {{"ledger":11,"type":"contract","topics":["{topic}"],"data":null}},
+            {{"ledger":12,"type":"contract","topics":["{topic}"],"data":null}}
+        ]}}"#
+    );
+    let file = write_temp(fixture.as_bytes(), ".json");
+    let path = file.path().to_str().unwrap();
+
+    let output = binary()
+        .args([
+            "events",
+            path,
+            "--from-ledger",
+            "11",
+            "--to-ledger",
+            "12",
+            "--json",
+        ])
+        .output()
+        .expect("run events");
+    assert!(output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ledgers: Vec<u64> = document["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["ledger"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ledgers, vec![11, 12]);
+    assert_eq!(document["data"]["returned"], 2);
+
+    let point = binary()
+        .args([
+            "events",
+            path,
+            "--from-ledger",
+            "10",
+            "--to-ledger",
+            "10",
+            "--json",
+        ])
+        .output()
+        .expect("run events");
+    assert!(point.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&point.stdout).unwrap();
+    assert_eq!(document["data"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(document["data"]["events"][0]["ledger"], 10);
+
+    binary()
+        .args([
+            "events",
+            path,
+            "--from-ledger",
+            "12",
+            "--to-ledger",
+            "11",
+            "--json",
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("\"code\":\"invalid_input\""));
 }
 
 #[test]

@@ -19,8 +19,10 @@ fuzz_target!(|data: &[u8]| {
     let records = [record];
     let event_filter = EventFilter {
         contract: Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_string()),
-        topic: Some("transfer".to_string()),
+        topic: Some(observatory_events::TopicFilter::parse("transfer").unwrap()),
         event_type: Some("contract".to_string()),
+        from_ledger: None,
+        to_ledger: None,
         limit: Some(10),
     };
     let _ = filter(&records, &event_filter);
