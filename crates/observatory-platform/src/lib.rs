@@ -32,7 +32,7 @@ pub use config::{
 pub use jobs::{Job, JobQueue, JobState};
 pub use observatory_compat::CompatibilityPolicy;
 pub use policy::{load_policy, parse_policy};
-pub use project::{ConfigFormat, ProjectConfig, ResolvedConfig};
+pub use project::{process_env_overrides, ConfigFormat, ProjectConfig, ResolvedConfig};
 pub use ratelimit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 pub use rbac::{authorize, authorize_with_scopes, validate_scopes, Permission, Role};
 pub use service::Observatory;
