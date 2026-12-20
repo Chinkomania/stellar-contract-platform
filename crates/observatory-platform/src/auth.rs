@@ -33,6 +33,12 @@ pub struct ApiKeyRecord {
     pub label: String,
     /// Whether the key has been revoked.
     pub revoked: bool,
+    /// Optional Unix timestamp (seconds) at which the key stops authenticating.
+    ///
+    /// Set on the old key during a rotation with a grace period. Absent for
+    /// keys that never expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// The authenticated identity behind a request.
@@ -73,8 +79,51 @@ pub trait KeyStore: Send + Sync {
     fn revoke(&mut self, id: &str) -> bool;
     /// Change a live key's role.
     fn set_role(&mut self, id: &str, role: Role) -> bool;
+    /// Rotate a live key by id, returning a replacement with a fresh secret
+    /// that inherits the old key's role, scopes, and label.
+    ///
+    /// When `grace_secs` is `Some(seconds)` with `seconds > 0`, the old key
+    /// remains authenticatable until `now_secs + seconds` and is rejected
+    /// thereafter. Otherwise the old key is revoked immediately. Returns
+    /// `Ok(None)` when the id is unknown or no longer active.
+    ///
+    /// The default implementation revokes immediately; stores that persist
+    /// expiry metadata override it to honor the grace period.
+    fn rotate(
+        &mut self,
+        id: &str,
+        grace_secs: Option<u64>,
+        now_secs: u64,
+    ) -> Result<Option<(String, ApiKeyRecord)>> {
+        let _ = grace_secs;
+        let Some(old) = self
+            .list()
+            .into_iter()
+            .find(|record| record.id == id && !record.revoked && !record.is_expired_at(now_secs))
+        else {
+            return Ok(None);
+        };
+        let (plaintext, record) = self.generate(old.role, &old.label, old.scopes)?;
+        self.revoke(id);
+        Ok(Some((plaintext, record)))
+    }
     /// Authenticate a presented key.
     fn authenticate(&self, provided: &str) -> Option<Principal>;
+    /// Authenticate a presented key at `now_secs`, honoring expiry windows.
+    fn authenticate_at(&self, provided: &str, now_secs: u64) -> Option<Principal> {
+        let principal = self.authenticate(provided)?;
+        let record = self
+            .list()
+            .into_iter()
+            .find(|record| record.id == principal.key_id)?;
+        if record
+            .expires_at
+            .is_some_and(|expires_at| now_secs >= expires_at)
+        {
+            return None;
+        }
+        Some(principal)
+    }
     /// List key metadata, sorted by id. Records never serialize the hash.
     fn list(&self) -> Vec<ApiKeyRecord>;
     /// Number of stored keys.
@@ -121,6 +170,7 @@ impl ApiKeyStore {
             scopes,
             label: label.to_string(),
             revoked: false,
+            expires_at: None,
         };
         self.keys.insert(id, record.clone());
         Ok((plaintext, record))
@@ -141,6 +191,7 @@ impl ApiKeyStore {
             scopes: None,
             label: label.to_string(),
             revoked: false,
+            expires_at: None,
         };
         self.keys.insert(record.id.clone(), record.clone());
         record
@@ -186,6 +237,7 @@ impl ApiKeyStore {
             scopes: None,
             label: label.to_string(),
             revoked: false,
+            expires_at: None,
         };
         self.keys.insert(id, record.clone());
         Ok(record)
@@ -234,9 +286,56 @@ impl ApiKeyStore {
         self.keys.is_empty()
     }
 
+    /// Rotate a live key, returning a replacement with a freshly generated
+    /// secret that inherits the old key's role, scopes, and label.
+    ///
+    /// With a positive `grace_secs`, the old key stays valid until
+    /// `now_secs + grace_secs` and is rejected afterwards. Without a grace
+    /// period (or with zero), the old key is revoked immediately. Returns
+    /// `Ok(None)` for an unknown, revoked, or already-expired key.
+    pub fn rotate(
+        &mut self,
+        id: &str,
+        grace_secs: Option<u64>,
+        now_secs: u64,
+    ) -> Result<Option<(String, ApiKeyRecord)>> {
+        let Some(old) = self
+            .keys
+            .get(id)
+            .filter(|record| !record.revoked && !record.is_expired_at(now_secs))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let (plaintext, record) = self.generate(old.role, &old.label, old.scopes)?;
+        if let Some(existing) = self.keys.get_mut(id) {
+            match grace_secs {
+                Some(grace) if grace > 0 => {
+                    let expires_at = now_secs.saturating_add(grace);
+                    existing.expires_at = Some(match old.expires_at {
+                        Some(previous) => previous.min(expires_at),
+                        None => expires_at,
+                    });
+                }
+                _ => existing.revoked = true,
+            }
+        }
+        Ok(Some((plaintext, record)))
+    }
+
     /// Authenticate a presented key, returning the principal on success.
+    ///
+    /// This does not enforce expiry windows; use [`Self::authenticate_at`] when
+    /// a clock is available.
     #[must_use]
     pub fn authenticate(&self, provided: &str) -> Option<Principal> {
+        self.authenticate_at(provided, 0)
+    }
+
+    /// Authenticate a presented key at `now_secs`, rejecting revoked keys and
+    /// keys whose grace period has elapsed.
+    #[must_use]
+    pub fn authenticate_at(&self, provided: &str, now_secs: u64) -> Option<Principal> {
         let mut parts = provided.trim().splitn(3, '_');
         if parts.next()? != KEY_PREFIX {
             return None;
@@ -244,7 +343,7 @@ impl ApiKeyStore {
         let id = parts.next()?;
         let secret = parts.next()?;
         let record = self.keys.get(id)?;
-        if record.revoked {
+        if record.revoked || record.is_expired_at(now_secs) {
             return None;
         }
         if sha256_hex(secret.as_bytes()) != record.hash {
@@ -255,6 +354,13 @@ impl ApiKeyStore {
             role: record.role,
             scopes: record.scopes.clone(),
         })
+    }
+}
+
+impl ApiKeyRecord {
+    fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| now_secs >= expires_at)
     }
 }
 
@@ -289,8 +395,21 @@ impl KeyStore for ApiKeyStore {
         ApiKeyStore::set_role(self, id, role)
     }
 
+    fn rotate(
+        &mut self,
+        id: &str,
+        grace_secs: Option<u64>,
+        now_secs: u64,
+    ) -> Result<Option<(String, ApiKeyRecord)>> {
+        ApiKeyStore::rotate(self, id, grace_secs, now_secs)
+    }
+
     fn authenticate(&self, provided: &str) -> Option<Principal> {
         ApiKeyStore::authenticate(self, provided)
+    }
+
+    fn authenticate_at(&self, provided: &str, now_secs: u64) -> Option<Principal> {
+        ApiKeyStore::authenticate_at(self, provided, now_secs)
     }
 
     fn list(&self) -> Vec<ApiKeyRecord> {
@@ -372,5 +491,98 @@ mod tests {
         assert_eq!(principal.scopes, Some(vec![Permission::RunAnalysis]));
         let json = serde_json::to_string(&record).unwrap();
         assert!(json.contains("run_analysis"));
+    }
+
+    #[test]
+    fn rotate_without_grace_revokes_the_old_key_immediately() {
+        let mut store = ApiKeyStore::new();
+        let (old_plaintext, old_record) = store
+            .generate(Role::Developer, "ci", Some(vec![Permission::RunAnalysis]))
+            .unwrap();
+        let (new_plaintext, new_record) = store
+            .rotate(&old_record.id, None, 1_000)
+            .unwrap()
+            .expect("live key rotates");
+
+        assert_ne!(old_plaintext, new_plaintext);
+        assert_ne!(old_record.id, new_record.id);
+        assert_eq!(new_record.role, Role::Developer);
+        assert_eq!(new_record.scopes, Some(vec![Permission::RunAnalysis]));
+        assert_eq!(new_record.label, "ci");
+        assert_ne!(old_record.hash, new_record.hash);
+
+        assert!(store.authenticate_at(&old_plaintext, 1_000).is_none());
+        let principal = store.authenticate_at(&new_plaintext, 1_000).unwrap();
+        assert_eq!(principal.key_id, new_record.id);
+        assert_eq!(principal.role, Role::Developer);
+        assert_eq!(principal.scopes, Some(vec![Permission::RunAnalysis]));
+        assert!(store
+            .list()
+            .iter()
+            .any(|record| record.id == old_record.id && record.revoked));
+    }
+
+    #[test]
+    fn rotate_with_grace_keeps_the_old_key_until_expiry() {
+        let mut store = ApiKeyStore::new();
+        let (old_plaintext, old_record) = store.generate(Role::Admin, "ops", None).unwrap();
+        let (new_plaintext, _) = store
+            .rotate(&old_record.id, Some(60), 1_000)
+            .unwrap()
+            .expect("live key rotates");
+
+        assert!(store.authenticate_at(&old_plaintext, 1_000).is_some());
+        assert!(store.authenticate_at(&old_plaintext, 1_059).is_some());
+        assert!(store.authenticate_at(&old_plaintext, 1_060).is_none());
+        assert!(store.authenticate_at(&new_plaintext, 1_060).is_some());
+
+        let old = store
+            .list()
+            .into_iter()
+            .find(|record| record.id == old_record.id)
+            .unwrap();
+        assert!(!old.revoked);
+        assert_eq!(old.expires_at, Some(1_060));
+    }
+
+    #[test]
+    fn rotating_unknown_revoked_or_expired_keys_returns_none() {
+        let mut store = ApiKeyStore::new();
+        assert!(store.rotate("missing", None, 0).unwrap().is_none());
+
+        let (old_plaintext, record) = store.generate(Role::Viewer, "x", None).unwrap();
+        store.revoke(&record.id);
+        assert!(store.rotate(&record.id, Some(30), 10).unwrap().is_none());
+        assert!(store.authenticate_at(&old_plaintext, 10).is_none());
+
+        let (grace_plaintext, grace_record) = store.generate(Role::Viewer, "y", None).unwrap();
+        store
+            .rotate(&grace_record.id, Some(10), 100)
+            .unwrap()
+            .expect("live key rotates");
+        assert!(store.authenticate_at(&grace_plaintext, 109).is_some());
+        assert!(store.rotate(&grace_record.id, None, 110).unwrap().is_none());
+    }
+
+    #[test]
+    fn generated_secrets_are_never_reused() {
+        let mut store = ApiKeyStore::new();
+        let (first, first_record) = store.generate(Role::Viewer, "same", None).unwrap();
+        let (second, second_record) = store.generate(Role::Viewer, "same", None).unwrap();
+        let (third, _) = store
+            .rotate(&second_record.id, None, 0)
+            .unwrap()
+            .expect("live key rotates");
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_ne!(first_record.id, second_record.id);
+    }
+
+    #[test]
+    fn expiry_is_omitted_from_serialized_records_when_absent() {
+        let mut store = ApiKeyStore::new();
+        let (_, record) = store.generate(Role::Viewer, "x", None).unwrap();
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("expires_at"));
     }
 }

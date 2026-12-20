@@ -45,6 +45,7 @@ pub const API_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/v1/audit/events"),
     ("POST", "/api/v1/keys"),
     ("GET", "/api/v1/keys"),
+    ("POST", "/api/v1/keys/{id}/rotate"),
     ("DELETE", "/api/v1/keys/{id}"),
     ("POST", "/api/v1/webhooks"),
     ("GET", "/api/v1/webhooks"),

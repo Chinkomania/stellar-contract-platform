@@ -109,7 +109,7 @@ fn diff_rejects_stdin_on_both_sides() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("stdin"));
-    }
+}
 
 #[test]
 fn json_reports_include_producer_metadata_without_changing_data() {
