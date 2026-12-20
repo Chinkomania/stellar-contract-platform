@@ -20,6 +20,26 @@ stellar-contract-platform [OPTIONS] <COMMAND>
 
 ## Commands
 
+### Reading WASM from stdin (`-`)
+
+Commands that accept a WASM artifact path (`inspect`, `spec`, `fingerprint`,
+`verify artifact`, `verify interface`, and `repro`) also accept `-` to read the
+artifact bytes from standard input, so build output can be piped directly:
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+stellar-contract-platform inspect - --json \
+  < target/wasm32-unknown-unknown/release/my_contract.wasm
+```
+
+`-` is read only when explicitly supplied; commands never wait on a terminal's
+stdin otherwise. The standard input stream is bounded by the same 64 MiB
+artifact limit as files and is rejected as soon as the limit is exceeded,
+without buffering an oversized stream. Errors name `stdin (`-`)` rather than a
+file path. `diff`, `compat`, `deployment compare`, and `repro --reference` accept
+`-` for at most one side; using it for both sides is a usage error (exit `2`).
+The artifact is read once, so stdin can only be consumed by a single input.
+
 ### `inspect <WASM> [--security] [--baseline <FILE>] [--dump-section <NAME>]`
 
 Inspects a WASM artifact: size, version, artifact SHA-256, type/function/table/
@@ -73,7 +93,10 @@ non-breaking, or informational. Always exits `0`.
 
 Assess compatibility under a documented policy. Exits `6` when incompatible.
 `--policy-file` loads explicit rules from a `.yml`, `.yaml`, `.toml`, or `.json`
-document; see [compatibility.md](compatibility.md).
+document; see [compatibility.md](compatibility.md). The GitHub Action exposes
+`policy-file` (forwarded as `--policy-file`) and `failure-threshold`
+(`strict` or `lenient`, forwarded as `--policy`) for this command; see
+[ci.md](ci.md#github-action).
 
 ### `fingerprint <WASM>`
 

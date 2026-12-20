@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use observatory_core::{Network, ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{validate_profile_name, AuditConfig, NetworkProfile};
+use crate::config::{
+    normalize_api_route_key, validate_api_route_keys, validate_profile_name, AuditConfig,
+    NetworkProfile,
+};
 use crate::ratelimit::RateLimitConfig;
 use crate::rbac::Role;
 
@@ -132,7 +135,7 @@ pub struct ApiSection {
     /// Optional rate-limit override.
     #[serde(default)]
     pub rate_limit: Option<RateLimitSection>,
-    /// Optional per-route limits, keyed by exact request path.
+    /// Optional per-route limits, keyed by API route pattern.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_limits: BTreeMap<String, RateLimitSection>,
     /// Optional CORS policy; an empty allow-list denies every cross-origin call.
@@ -412,6 +415,7 @@ impl ProjectConfig {
         self.trusted_proxies().validate()?;
         self.security_headers().validate()?;
         self.ci.failure_statuses()?;
+        validate_api_route_keys(self.api.route_limits.keys().map(String::as_str))?;
         for (name, profile) in &self.profiles {
             validate_profile_name(name)?;
             profile.validate()?;
@@ -550,7 +554,7 @@ impl ProjectConfig {
             .unwrap_or_default()
     }
 
-    /// Resolve per-route rate-limit overrides, keyed by exact request path.
+    /// Resolve per-route rate-limit overrides, keyed by normalized API route.
     #[must_use]
     pub fn route_limits(&self) -> BTreeMap<String, RateLimitConfig> {
         self.api
@@ -558,7 +562,7 @@ impl ProjectConfig {
             .iter()
             .map(|(path, section)| {
                 (
-                    path.clone(),
+                    normalize_api_route_key(path),
                     RateLimitConfig {
                         limit: section.limit,
                         window_secs: section.window_secs,
@@ -909,6 +913,22 @@ mod tests {
             default.rpc.endpoint.as_deref(),
             Some("https://base.example.org")
         );
+    }
+
+    #[test]
+    fn route_limits_accept_documented_forms_and_reject_unknown_keys() {
+        let yaml = "api:\n  route_limits:\n    contracts/inspect/:\n      limit: 1\n      window_secs: 60\n    /api/v1/webhooks/{id}:\n      limit: 2\n      window_secs: 60\n";
+        let config = ProjectConfig::parse(yaml, ConfigFormat::Yaml).unwrap();
+        let limits = config.route_limits();
+        assert_eq!(limits["/api/v1/contracts/inspect"].limit, 1);
+        assert_eq!(limits["/api/v1/webhooks/{id}"].limit, 2);
+
+        let error = ProjectConfig::parse(
+            "api:\n  route_limits:\n    /api/v1/contracts/inspct:\n      limit: 1\n      window_secs: 60\n",
+            ConfigFormat::Yaml,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("/api/v1/contracts/inspct"));
     }
 
     #[test]

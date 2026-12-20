@@ -31,43 +31,12 @@ use crate::http::{Request, Response};
 use crate::metrics::{self, Metrics};
 use crate::pagination::{page_of, PageRequest};
 
-/// The API version prefix.
-pub const API_PREFIX: &str = "/api/v1";
-
-/// The Prometheus metrics endpoint path.
-pub const METRICS_PATH: &str = "/api/v1/metrics";
-
-/// The machine-readable error catalog endpoint path.
-pub const ERRORS_PATH: &str = "/api/v1/errors";
+pub use observatory_platform::{API_PREFIX, ERRORS_PATH, METRICS_PATH};
 
 /// The declared routes: `(method, path)`. Used by the router and by the
-/// OpenAPI synchronization test.
-pub const ROUTES: &[(&str, &str)] = &[
-    ("GET", "/api/v1/health"),
-    ("GET", "/api/v1/readiness"),
-    ("GET", "/api/v1/version"),
-    ("GET", METRICS_PATH),
-    ("GET", ERRORS_PATH),
-    ("POST", "/api/v1/contracts/inspect"),
-    ("POST", "/api/v1/contracts/spec"),
-    ("POST", "/api/v1/contracts/diff"),
-    ("POST", "/api/v1/contracts/compatibility"),
-    ("POST", "/api/v1/contracts/fingerprint"),
-    ("POST", "/api/v1/contracts/security"),
-    ("POST", "/api/v1/contracts/events"),
-    ("POST", "/api/v1/jobs"),
-    ("GET", "/api/v1/jobs"),
-    ("POST", "/api/v1/jobs/cancel"),
-    ("GET", "/api/v1/audit/events"),
-    ("POST", "/api/v1/keys"),
-    ("GET", "/api/v1/keys"),
-    ("DELETE", "/api/v1/keys/{id}"),
-    ("POST", "/api/v1/webhooks"),
-    ("GET", "/api/v1/webhooks"),
-    ("GET", "/api/v1/webhooks/{id}"),
-    ("PATCH", "/api/v1/webhooks/{id}"),
-    ("DELETE", "/api/v1/webhooks/{id}"),
-];
+/// OpenAPI synchronization test. Defined once in the platform crate so
+/// configuration validation shares the exact route table.
+pub const ROUTES: &[(&str, &str)] = observatory_platform::API_ROUTES;
 
 /// Maximum number of events returned by one `/contracts/events` request.
 pub const MAX_EVENT_RESULTS: usize = 1000;
@@ -1364,6 +1333,22 @@ mod tests {
             "   ",
         );
         assert_eq!(api.handle(&empty, "ip", 3).status, 400);
+    }
+
+    #[test]
+    fn every_declared_route_is_valid_for_route_limits() {
+        for (_, path) in ROUTES {
+            observatory_platform::validate_api_route_keys([*path]).unwrap();
+            let unprefixed = path.strip_prefix("/api/v1").unwrap();
+            for form in [
+                unprefixed.to_string(),
+                format!("{unprefixed}/"),
+                format!("{path}/"),
+            ] {
+                observatory_platform::validate_api_route_keys([form.as_str()])
+                    .unwrap_or_else(|error| panic!("{form}: {error}"));
+            }
+        }
     }
 
     #[test]

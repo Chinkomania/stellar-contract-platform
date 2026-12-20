@@ -66,12 +66,76 @@ jobs:
         run: |
           test "${{ steps.compat.outputs.exit-code }}" = "6"
 
+      - name: Write a lenient compatibility policy document
+        shell: bash
+        run: |
+          cat > observatory-policy-lenient.yml <<'EOF'
+          function_removal_is_breaking: false
+          signature_change_is_breaking: false
+          type_removal_is_breaking: false
+          type_change_is_breaking: false
+          event_removal_is_breaking: false
+          event_change_is_breaking: false
+          EOF
+
+      - name: Compat (policy file makes the change compatible)
+        id: compat_policy
+        uses: ./.github/actions/observatory
+        with:
+          command: compat
+          baseline: demo/fixtures/old.wasm
+          wasm: demo/fixtures/new.wasm
+          path: crates/observatory-cli
+          policy-file: observatory-policy-lenient.yml
+          report: observatory-compat-policy.json
+
+      - name: Assert policy file changes the verdict
+        shell: bash
+        run: |
+          test "${{ steps.compat_policy.outputs.exit-code }}" = "0"
+          grep -Eq '"status": *"compatible"' observatory-compat-policy.json
+
+      - name: Compat (lenient failure threshold)
+        id: compat_threshold
+        uses: ./.github/actions/observatory
+        with:
+          command: compat
+          baseline: demo/fixtures/old.wasm
+          wasm: demo/fixtures/new.wasm
+          path: crates/observatory-cli
+          failure-threshold: lenient
+          report: observatory-compat-threshold.json
+
+      - name: Assert failure threshold changes exit status
+        shell: bash
+        run: |
+          test "${{ steps.compat_threshold.outputs.exit-code }}" = "0"
+          test "${{ steps.compat.outputs.exit-code }}" = "6"
+
+      - name: Compat rejects a missing policy file
+        id: missing_policy
+        continue-on-error: true
+        uses: ./.github/actions/observatory
+        with:
+          command: compat
+          baseline: demo/fixtures/old.wasm
+          wasm: demo/fixtures/new.wasm
+          path: crates/observatory-cli
+          policy-file: missing-policy.yml
+          report: observatory-compat-missing-policy.json
+
+      - name: Assert missing policy file fails validation
+        shell: bash
+        run: |
+          test "${{ steps.missing_policy.outcome }}" = "failure"
+
       - name: Assert job summary
         shell: bash
         run: |
           grep -q "Stellar Contract Observatory: inspect" "$GITHUB_STEP_SUMMARY"
           grep -q "Stellar Contract Observatory: diff" "$GITHUB_STEP_SUMMARY"
           grep -q 'Compatibility status: `incompatible`' "$GITHUB_STEP_SUMMARY"
+          grep -q 'Compatibility status: `compatible`' "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reports
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use observatory_compat::{assess, CompatibilityStatus};
+use observatory_core::limits::MAX_WASM_BYTES;
 use observatory_core::{
     ExitCode as ObservatoryExit, Network, ObservatoryError, OutputFormat, Result,
 };
@@ -71,7 +72,7 @@ struct Cli {
 enum Command {
     /// Inspect a WASM contract artifact.
     Inspect {
-        /// Path to a `.wasm` file.
+        /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
         /// Also run bounded interface/artifact heuristics.
         #[arg(long)]
@@ -85,7 +86,7 @@ enum Command {
     },
     /// Inspect the contract specification embedded in a WASM artifact.
     Spec {
-        /// Path to a `.wasm` file.
+        /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
         /// Show a single function by name.
         #[arg(long)]
@@ -116,9 +117,9 @@ enum Command {
     },
     /// Diff two contract interfaces.
     Diff {
-        /// Baseline contract WASM.
+        /// Baseline contract WASM, or `-` to read from stdin.
         old: PathBuf,
-        /// Updated contract WASM.
+        /// Updated contract WASM, or `-` to read from stdin (not both).
         new: PathBuf,
         /// Render the diff as Markdown (human mode only).
         #[arg(long)]
@@ -126,9 +127,9 @@ enum Command {
     },
     /// Assess compatibility of two contract interfaces.
     Compat {
-        /// Baseline contract WASM.
+        /// Baseline contract WASM, or `-` to read from stdin.
         old: PathBuf,
-        /// Updated contract WASM.
+        /// Updated contract WASM, or `-` to read from stdin (not both).
         new: PathBuf,
         /// Compatibility policy: `strict` or `lenient` (overrides the project config).
         #[arg(long, conflicts_with = "policy_file")]
@@ -139,7 +140,7 @@ enum Command {
     },
     /// Compute deterministic fingerprints for a contract artifact.
     Fingerprint {
-        /// Path to a `.wasm` file.
+        /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
     },
     /// Inspect a deployed contract using a mocked RPC fixture.
@@ -153,9 +154,9 @@ enum Command {
     Audit(AuditCommand),
     /// Report embedded environment and build metadata for reproducibility.
     Repro {
-        /// Path to a `.wasm` file.
+        /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
-        /// Reference artifact to compare embedded metadata against.
+        /// Reference artifact to compare embedded metadata against, or `-` for stdin.
         #[arg(long)]
         reference: Option<PathBuf>,
         /// Report `dep:` dependency entries and compare them with `--reference`.
@@ -213,7 +214,7 @@ enum DeploymentCommand {
         /// Contract id (required when either side uses an RPC fixture).
         #[arg(long)]
         contract: Option<String>,
-        /// Local WASM artifact for the left side.
+        /// Local WASM artifact for the left side, or `-` for stdin.
         #[arg(long, conflicts_with = "left_fixture")]
         left_wasm: Option<PathBuf>,
         /// RPC fixture for the left side (requires `--contract`).
@@ -222,7 +223,7 @@ enum DeploymentCommand {
         /// Network label for the left side.
         #[arg(long, default_value = "mainnet")]
         left_network: String,
-        /// Local WASM artifact for the right side.
+        /// Local WASM artifact for the right side, or `-` for stdin (not both).
         #[arg(long, conflicts_with = "right_fixture")]
         right_wasm: Option<PathBuf>,
         /// RPC fixture for the right side (requires `--contract`).
@@ -238,7 +239,7 @@ enum DeploymentCommand {
 enum VerifyCommand {
     /// Verify a local artifact against a deployed contract.
     Artifact {
-        /// Path to a `.wasm` file.
+        /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
         /// Contract id (C... strkey).
         #[arg(long)]
@@ -252,7 +253,7 @@ enum VerifyCommand {
     },
     /// Compare the local interface against the deployed contract's interface.
     Interface {
-        /// Path to a `.wasm` file.
+        /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
         /// Contract id (C... strkey).
         #[arg(long)]
@@ -662,7 +663,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             dump_section,
             baseline,
         } => {
-            let bytes = observatory_wasm::load_file(wasm)?;
+            let bytes = load_wasm_input(wasm)?;
             let report = observatory_wasm::inspect(&bytes)?;
             let interface = ContractInterface::from_wasm(&bytes).ok();
             let mut audit = observatory_audit::audit_artifact_with_config(&report, &project.audit)?;
@@ -718,7 +719,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             function,
             r#type,
         } => {
-            let bytes = observatory_wasm::load_file(wasm)?;
+            let bytes = load_wasm_input(wasm)?;
             let spec = observatory_spec::parse_wasm(&bytes)?;
             let summary = observatory_spec::summarize(&spec);
             if let Some(name) = function {
@@ -806,6 +807,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             Ok(ObservatoryExit::Success)
         }
         Command::Diff { old, new, markdown } => {
+            reject_two_stdin(old, new)?;
             let old_interface = load_interface(old)?;
             let new_interface = load_interface(new)?;
             let result = diff(&old_interface, &new_interface);
@@ -822,6 +824,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             policy,
             policy_file,
         } => {
+            reject_two_stdin(old, new)?;
             let policy = if let Some(path) = policy_file {
                 observatory_platform::load_policy(path)?
             } else {
@@ -850,14 +853,20 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
         Command::Fingerprint { wasm } => {
             // Hash by streaming so large artifacts are not buffered whole. The
             // interface fingerprint still needs the bytes; when the artifact
-            // exceeds the load bound it is simply omitted.
-            let artifact = observatory_wasm::artifact_fingerprint_file(wasm)?;
-            let interface = match observatory_wasm::load_file(wasm) {
-                Ok(bytes) => ContractInterface::from_wasm(&bytes)
+            // exceeds the load bound it is simply omitted. Stdin is read once.
+            let (artifact, loaded) = if is_stdin(wasm) {
+                let bytes = load_wasm_input(wasm)?;
+                (observatory_wasm::artifact_fingerprint(&bytes), Some(bytes))
+            } else {
+                let artifact = observatory_wasm::artifact_fingerprint_file(wasm)?;
+                (artifact, observatory_wasm::load_file(wasm).ok())
+            };
+            let interface = match loaded {
+                Some(bytes) => ContractInterface::from_wasm(&bytes)
                     .ok()
                     .map(|interface| interface.fingerprint())
                     .transpose()?,
-                Err(_) => None,
+                None => None,
             };
             let payload = serde_json::json!({
                 "artifact_sha256": artifact,
@@ -898,6 +907,13 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             right_fixture,
             right_network,
         }) => {
+            if left_wasm.as_deref().is_some_and(is_stdin)
+                && right_wasm.as_deref().is_some_and(is_stdin)
+            {
+                return Err(ObservatoryError::invalid(
+                    "only one side may read from stdin (`-`)",
+                ));
+            }
             let contract = contract.as_deref();
             let left = load_network_contract(
                 contract,
@@ -928,7 +944,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             network,
         }) => {
             let failures = verification_failure_policy(&project)?;
-            let bytes = observatory_wasm::load_file(wasm)?;
+            let bytes = load_wasm_input(wasm)?;
             let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
             let result =
@@ -947,7 +963,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             force,
         }) => {
             let failures = verification_failure_policy(&project)?;
-            let bytes = observatory_wasm::load_file(wasm)?;
+            let bytes = load_wasm_input(wasm)?;
             let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
             let (result, deployed_interface) =
@@ -1150,10 +1166,15 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     "`--sbom-format` requires `--sbom`",
                 ));
             }
-            let bytes = observatory_wasm::load_file(wasm)?;
+            if is_stdin(wasm) && reference.as_deref().is_some_and(is_stdin) {
+                return Err(ObservatoryError::invalid(
+                    "only one WASM input may read from stdin (`-`)",
+                ));
+            }
+            let bytes = load_wasm_input(wasm)?;
             let reference_bytes = reference
                 .as_ref()
-                .map(|path| observatory_wasm::load_file(path))
+                .map(|path| load_wasm_input(path))
                 .transpose()?;
             if *sbom {
                 match sbom_format.unwrap_or(SbomFormatArg::Observatory) {
@@ -1381,8 +1402,33 @@ fn verification_exit(status: VerificationStatus, failures: &BTreeSet<String>) ->
     }
 }
 
+fn is_stdin(path: &Path) -> bool {
+    path == Path::new("-")
+}
+
+/// Read a WASM artifact from a path, or from stdin when the path is `-`.
+fn load_wasm_input(path: &Path) -> Result<Vec<u8>> {
+    if is_stdin(path) {
+        return observatory_core::limits::read_bounded(
+            std::io::stdin().lock(),
+            MAX_WASM_BYTES,
+            "stdin (`-`)",
+        );
+    }
+    observatory_wasm::load_file(path)
+}
+
+fn reject_two_stdin(old: &Path, new: &Path) -> Result<()> {
+    if is_stdin(old) && is_stdin(new) {
+        return Err(ObservatoryError::invalid(
+            "only one WASM input may read from stdin (`-`)",
+        ));
+    }
+    Ok(())
+}
+
 fn load_interface(path: &Path) -> Result<ContractInterface> {
-    let bytes = observatory_wasm::load_file(path)?;
+    let bytes = load_wasm_input(path)?;
     ContractInterface::from_wasm(&bytes)
 }
 
@@ -1435,7 +1481,7 @@ fn load_network_contract(
 ) -> Result<observatory_deployment::NetworkContract> {
     match (wasm, fixture) {
         (Some(path), None) => {
-            let bytes = observatory_wasm::load_file(path)?;
+            let bytes = load_wasm_input(path)?;
             observatory_deployment::network_contract_from_wasm(network, contract, &bytes)
         }
         (None, Some(path)) => {
