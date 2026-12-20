@@ -166,14 +166,17 @@ a crash artifact is present, including when the smoke run itself already failed.
 ## Coverage
 
 CI reports line coverage with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov),
-which uses LLVM's source-based instrumentation. The `Coverage` job runs on every
-pull request and on pushes to `main`:
+pinned to `0.9.4` via `taiki-e/install-action`, which uses LLVM's source-based
+instrumentation. The `Coverage` job runs on every pull request and on pushes to
+`main`:
 
 ```bash
 mkdir -p target/coverage
 cargo llvm-cov --workspace --all-features \
+  --lib --bins --tests \
   --lcov --output-path target/coverage/lcov.info
 cargo llvm-cov report --summary-only | tee target/coverage/summary.txt
+cargo llvm-cov report --fail-under-lines 50
 ```
 
 The job:
@@ -181,23 +184,33 @@ The job:
 - writes a readable summary to the GitHub Actions job summary (visible from the
   pull request checks page),
 - uploads `target/coverage/lcov.info` and `target/coverage/summary.txt` as the
-  `coverage` artifact,
-- runs an advisory coverage floor with `continue-on-error: true`. The floor is
-  `0` while a baseline is established, so coverage is **reported but not
-  enforced**. Raise `COVERAGE_ADVISORY_MIN_LINES` in `.github/workflows/ci.yml`
-  once a sensible baseline is agreed.
+  `coverage` artifact for 14 days,
+- fails when workspace line coverage falls below the initial floor of **50%**.
+  The floor (`COVERAGE_MIN_LINES` in `.github/workflows/ci.yml`) is deliberately
+  conservative so it catches regressions rather than enforcing an arbitrary high
+  target. Ratchet it upward as coverage improves.
 
-Run the same commands locally after installing the tool:
+The target selection (`--lib --bins --tests`) includes unit, integration, and
+CLI tests while leaving out doc tests, benchmarks, and examples; `fuzz/` is a
+separate crate outside the workspace and is not measured. Doc tests are not
+instrumented. Generated reports are written under `target/coverage/` and ignored
+by git.
+
+Run the same command locally after installing the pinned tool:
 
 ```bash
 rustup component add llvm-tools-preview
-cargo install cargo-llvm-cov --locked
-cargo llvm-cov --workspace --all-features --open
+cargo install cargo-llvm-cov --version 0.9.4 --locked
+mkdir -p target/coverage
+cargo llvm-cov --workspace --all-features \
+  --lib --bins --tests \
+  --lcov --output-path target/coverage/lcov.info
+cargo llvm-cov report --summary-only | tee target/coverage/summary.txt
+cargo llvm-cov report --fail-under-lines 50
 ```
 
-`cargo llvm-cov` merges the workspace test run, so the numbers include unit,
-integration, and CLI tests. Doc tests are not instrumented. Failed tests still
-fail the job; only the coverage floor is advisory.
+Use `cargo llvm-cov --workspace --all-features --lib --bins --tests --open` to
+browse the report interactively.
 
 ## Adding tests
 

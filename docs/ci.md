@@ -93,22 +93,23 @@ change cannot merge with a broken platform or drift in generated artifacts:
 - `Clippy`
 - `OpenAPI sync`
 - `Test (ubuntu-latest)`, `Test (macos-latest)`, and `Test (windows-latest)`
+- `Coverage`
 - `MSRV (1.88.0)`
 - `Package dry run`
 - `Docs`
 
-`Coverage` can be required once its advisory floor is raised; while the floor
-is `0` it is informative only. The dependency security audit is path-triggered
+The dependency security audit is path-triggered
 and scheduled, so require it only if the repository uses a merge queue or a
 separate always-on audit policy. Keep the three `Test (...)` checks required
 individually: a single platform passing does not cover the others.
 
 ## Coverage
 
-The `Coverage` CI job runs `cargo-llvm-cov` on pull requests and pushes to
-`main`, writes a summary to the job summary, and uploads an `lcov.info` artifact.
-The coverage floor is advisory (`continue-on-error`) while a baseline is
-established. See [testing.md](testing.md#coverage) for the exact commands.
+The `Coverage` CI job runs pinned `cargo-llvm-cov` on pull requests and pushes to
+`main`, writes a summary to the job summary, uploads `lcov.info` and
+`summary.txt` artifacts, and fails below the documented workspace line-coverage
+floor. The floor ratchets upward as coverage improves. See
+[testing.md](testing.md#coverage) for the exact commands.
 
 ## JSON reports
 
