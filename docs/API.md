@@ -36,8 +36,25 @@ X-API-Key: sco_<id>_<secret>
 
 Keys are random; only a SHA-256 hash is stored, and the hash is never returned.
 The plaintext is shown exactly once at creation. The default store is in memory;
-a `FileKeyStore` persists only ids, hashes, roles, labels, and revocation state,
-so keys survive a restart without ever writing the plaintext to disk.
+a `FileKeyStore` persists only ids, hashes, roles, labels, scopes, revocation
+state, and any rotation expiry, so keys survive a restart without ever writing
+the plaintext to disk.
+
+### Rotating a key
+
+Keys can be rotated without downtime. The replacement inherits the old key's
+role, scopes, and label, and always receives a freshly generated random secret
+(secrets are never reused).
+
+1. Call `POST /api/v1/keys/{id}/rotate` with `{"grace_secs": 3600}` to keep the
+   old key authenticating for one hour while the replacement is deployed. Send
+   `{}` (or `"grace_secs": 0`) to revoke the old key immediately.
+2. The response (`201`) contains the replacement's id and plaintext exactly
+   once. Store the new secret in the client deployment and switch requests over.
+3. Both keys authenticate during the grace window. When the window expires the
+   old key is rejected with `401`, exactly as if it had been revoked. The old
+   key can also be revoked early with `DELETE /api/v1/keys/{id}`.
+4. Confirm the replacement works, then remove the old secret from clients.
 
 | Status | Body `code` | Meaning |
 | ------ | ----------- | ------- |
@@ -199,8 +216,8 @@ key is rejected with `401 key_expired` once `now >= expires_at`. The response
 listing never returns the plaintext.
 
 ### `GET /api/v1/keys` (admin)
-Lists key metadata (id, role, label, revocation state, optional `expires_at`, and
-optional `last_used_at` in epoch seconds) as a paginated
+Lists key metadata (id, role, scopes, label, revocation state, optional
+`expires_at`, and optional `last_used_at` in epoch seconds) as a paginated
 [`Page`](#pagination). Requires `manage_keys`. Hashes, secrets, and plaintext
 are never included. `last_used_at` is updated on successful authentication
 (failed, revoked, and expired attempts do not update it) and persisted to
@@ -215,6 +232,15 @@ intersection. Hashes, plaintext keys, and key prefixes are never returned.
 Available to every valid role (viewer, developer, maintainer, admin). Missing,
 invalid, or revoked keys receive `401 unauthorized`. The response is a
 `principal` report envelope under `data`.
+
+### `POST /api/v1/keys/{id}/rotate` (admin)
+Rotates a live key. Requires `manage_keys`. Body:
+`{ "grace_secs": 3600 }` (`grace_secs` is optional; absent or `0` revokes the
+old key immediately). The response (`201`) has the same shape as key creation,
+plus `replaces` (the old id) and `grace_secs`. The replacement inherits the old
+key's role, scopes, and label with a new random secret; the old key stays valid
+until `now + grace_secs` and is rejected afterwards. An unknown, revoked, or
+expired id returns `404`.
 
 ### `DELETE /api/v1/keys/{id}` (admin)
 Revokes a key. Requires `manage_keys`. Revocation takes effect immediately; the
@@ -482,6 +508,20 @@ catalog. Each entry has `code`, `status`, `description`, and `retryable`:
 rate-limit reset or an upstream RPC failure). Client errors such as
 `bad_request` are not retryable without changing the request. The catalog also
 appears in the OpenAPI document `GET /api/v1/errors` operation.
+
+### Adding an error code
+
+When adding a new API error code, update all of the following in the same change
+so callers never see an unknown or inconsistently named code:
+
+1. Add the entry to `ERROR_CATALOG` in `crates/observatory-api/src/errors.rs`
+   (code, HTTP status, description, retryability).
+2. Add the variant to `ApiErrorCode` in `crates/observatory-client/src/lib.rs`,
+   and map it in both `from_code` and `as_str` so it round-trips.
+3. Add the code to `API_ERROR_CODES` in `sdks/typescript/src/errors.ts`; the
+   exported `ApiErrorCode` type is derived from that array.
+4. Run `cargo test -p observatory-api --test error_code_parity`. The parity
+   test compares the catalog against both SDK code lists and fails on drift.
 
 ## OpenAPI synchronization
 

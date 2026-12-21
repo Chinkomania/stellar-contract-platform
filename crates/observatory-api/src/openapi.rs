@@ -4,9 +4,11 @@
 //! ([`crate::api::ROUTES`]) so it cannot drift from the implementation. A test
 //! asserts the two stay in sync.
 
+use std::fmt;
+
 use serde_json::{json, Value};
 
-use crate::api::{ERRORS_PATH, METRICS_PATH, ROUTES};
+use crate::api::{API_PREFIX, ERRORS_PATH, METRICS_PATH, ROUTES};
 use crate::pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
 
 /// The OpenAPI version implemented by this document.
@@ -252,6 +254,18 @@ pub fn document() -> Value {
                         }
                     }
                 },
+                "RotateKeyRequest": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [],
+                    "properties": {
+                        "grace_secs": {
+                            "type": ["integer", "null"],
+                            "minimum": 0,
+                            "description": "Seconds the old key remains valid after rotation; absent or zero revokes it immediately."
+                        }
+                    }
+                },
                 "CreateWebhookRequest": {
                     "type": "object",
                     "additionalProperties": false,
@@ -402,6 +416,7 @@ fn request_schema_for(path: &str) -> Option<&'static str> {
         "/api/v1/jobs" => Some("CreateJobRequest"),
         "/api/v1/jobs/cancel" => Some("CancelJobRequest"),
         "/api/v1/keys" => Some("CreateKeyRequest"),
+        "/api/v1/keys/{id}/rotate" => Some("RotateKeyRequest"),
         "/api/v1/webhooks" => Some("CreateWebhookRequest"),
         "/api/v1/webhooks/{id}" => Some("UpdateWebhookRequest"),
         _ => None,
@@ -445,10 +460,287 @@ fn summary_for(path: &str) -> &'static str {
         "/api/v1/audit/events" => "Read the structured audit log",
         "/api/v1/keys" => "Create or list API keys",
         "/api/v1/keys/{id}" => "Revoke an API key",
+        "/api/v1/keys/{id}/rotate" => "Rotate an API key",
         "/api/v1/webhooks" => "List or create webhook subscriptions",
         "/api/v1/webhooks/{id}" => "Read, update, or delete a webhook subscription",
         _ => "Operation",
     }
+}
+
+const HTTP_METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
+/// Normalize a route or OpenAPI path for comparison.
+///
+/// Ensures a leading slash, applies the canonical `/api/v1` prefix, strips a
+/// trailing slash, and canonicalizes path parameter placeholders (`{id}`,
+/// `:id`, and `<id>` all become `{id}`).
+#[must_use]
+pub fn normalize_api_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    let with_leading = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let canonical =
+        if with_leading == API_PREFIX || with_leading.starts_with(&format!("{API_PREFIX}/")) {
+            with_leading
+        } else if with_leading == "/" {
+            API_PREFIX.to_string()
+        } else {
+            format!("{API_PREFIX}{with_leading}")
+        };
+    canonical
+        .split('/')
+        .map(normalize_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn normalize_segment(segment: &str) -> String {
+    if let Some(name) = segment
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+    {
+        return format!("{{{}}}", name.trim());
+    }
+    if let Some(name) = segment.strip_prefix(':') {
+        if !name.is_empty() {
+            return format!("{{{name}}}");
+        }
+    }
+    if let Some(name) = segment
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+    {
+        if !name.is_empty() {
+            return format!("{{{name}}}");
+        }
+    }
+    segment.to_string()
+}
+
+/// Extract path parameter names from a route or OpenAPI path template, in order.
+#[must_use]
+pub fn path_param_names(path: &str) -> Vec<String> {
+    normalize_api_path(path)
+        .split('/')
+        .filter_map(|segment| {
+            let name = segment.strip_prefix('{')?.strip_suffix('}')?;
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// The path shape with parameter names erased, used to detect renamed params.
+fn path_shape(path: &str) -> String {
+    normalize_api_path(path)
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                "{}"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn format_param_list(params: &[String]) -> String {
+    params
+        .iter()
+        .map(|name| format!("{{{name}}}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Concrete drift entries found between a route table and an OpenAPI document.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OpenApiDrift {
+    issues: Vec<String>,
+}
+
+impl OpenApiDrift {
+    /// Whether the route table and document agree.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// The human-readable drift entries.
+    #[must_use]
+    pub fn issues(&self) -> &[String] {
+        &self.issues
+    }
+}
+
+impl fmt::Display for OpenApiDrift {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, issue) in self.issues.iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "- {issue}")?;
+        }
+        Ok(())
+    }
+}
+
+struct DocumentedOperation {
+    method: String,
+    raw_path: String,
+    normalized: String,
+    template_params: Vec<String>,
+    matched: bool,
+}
+
+fn declared_path_params(parameters: Option<&Value>) -> Vec<String> {
+    parameters
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|parameter| {
+                    let object = parameter.as_object()?;
+                    if object.get("in").and_then(Value::as_str) != Some("path") {
+                        return None;
+                    }
+                    object
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Compare a route table against an OpenAPI document, returning concrete drift.
+///
+/// Paths are normalized with [`normalize_api_path`], and path parameter names
+/// are compared both between route/document templates and against each
+/// operation's `in: path` parameter declarations.
+#[must_use]
+pub fn openapi_drift(routes: &[(&str, &str)], document: &Value) -> OpenApiDrift {
+    let mut issues = Vec::new();
+    let Some(paths) = document.get("paths").and_then(Value::as_object) else {
+        return OpenApiDrift {
+            issues: vec!["OpenAPI document is missing its `paths` object".to_string()],
+        };
+    };
+
+    let mut documented: Vec<DocumentedOperation> = Vec::new();
+    for (raw_path, item) in paths {
+        let Some(item_map) = item.as_object() else {
+            issues.push(format!("OpenAPI path item `{raw_path}` is not an object"));
+            continue;
+        };
+        let path_level_params = declared_path_params(item_map.get("parameters"));
+        let normalized = normalize_api_path(raw_path);
+        let template_params = path_param_names(raw_path);
+        for method in HTTP_METHODS {
+            let Some(operation) = item_map.get(method) else {
+                continue;
+            };
+            let mut declared = path_level_params.clone();
+            if let Some(operation_map) = operation.as_object() {
+                declared.extend(declared_path_params(operation_map.get("parameters")));
+            }
+            let method_upper = method.to_ascii_uppercase();
+            for name in &template_params {
+                if !declared.contains(name) {
+                    issues.push(format!(
+                        "OpenAPI operation {method_upper} {raw_path} declares path template parameter {{{name}}} but has no matching `in: path` parameter"
+                    ));
+                }
+            }
+            for name in &declared {
+                if !template_params.contains(name) {
+                    issues.push(format!(
+                        "OpenAPI operation {method_upper} {raw_path} declares path parameter `{name}` that is not present in the path template"
+                    ));
+                }
+            }
+            documented.push(DocumentedOperation {
+                method: method_upper,
+                raw_path: raw_path.clone(),
+                normalized: normalized.clone(),
+                template_params: template_params.clone(),
+                matched: false,
+            });
+        }
+    }
+
+    for (method, raw_path) in routes {
+        let method_upper = method.to_ascii_uppercase();
+        let normalized = normalize_api_path(raw_path);
+        let expected_params = path_param_names(raw_path);
+        let shape = path_shape(raw_path);
+
+        if let Some(operation) = documented
+            .iter_mut()
+            .find(|op| !op.matched && op.method == method_upper && op.normalized == normalized)
+        {
+            operation.matched = true;
+            continue;
+        }
+
+        if documented.iter().any(|op| op.normalized == normalized) {
+            let methods = documented
+                .iter()
+                .filter(|op| op.normalized == normalized)
+                .map(|op| op.method.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            issues.push(format!(
+                "missing OpenAPI operation for route {method_upper} {raw_path} (normalized {normalized}); documented method(s) for this path: {methods}"
+            ));
+            continue;
+        }
+
+        if let Some(operation) = documented.iter_mut().find(|op| {
+            !op.matched && op.method == method_upper && path_shape(&op.normalized) == shape
+        }) {
+            operation.matched = true;
+            issues.push(format!(
+                "path parameter name mismatch for {method_upper}: route {raw_path} has template parameter(s) [{}], documented path {} has [{}]",
+                format_param_list(&expected_params),
+                operation.raw_path,
+                format_param_list(&operation.template_params),
+            ));
+            continue;
+        }
+
+        issues.push(format!(
+            "missing OpenAPI operation for route {method_upper} {raw_path} (normalized {normalized})"
+        ));
+    }
+
+    for operation in documented.iter().filter(|op| !op.matched) {
+        issues.push(format!(
+            "extra OpenAPI operation documented but absent from ROUTES: {} {}",
+            operation.method, operation.normalized
+        ));
+    }
+
+    OpenApiDrift { issues }
+}
+
+/// Assert that a route table and OpenAPI document have no drift.
+///
+/// # Panics
+///
+/// Panics with every concrete drift entry when the route table and document
+/// disagree.
+pub fn assert_openapi_matches_routes(routes: &[(&str, &str)], document: &Value) {
+    let drift = openapi_drift(routes, document);
+    assert!(
+        drift.is_empty(),
+        "OpenAPI drift detected between ROUTES and the generated document:\n{drift}"
+    );
 }
 
 #[cfg(test)]
@@ -458,21 +750,7 @@ mod tests {
     #[test]
     fn every_route_is_documented_and_vice_versa() {
         let document = document();
-        let paths = document["paths"].as_object().unwrap();
-        for (method, path) in ROUTES {
-            let entry = paths
-                .get(*path)
-                .unwrap_or_else(|| panic!("route {path} missing from OpenAPI document"));
-            assert!(
-                entry.get(method.to_ascii_lowercase()).is_some(),
-                "method {method} missing for {path}"
-            );
-        }
-        let documented = paths
-            .values()
-            .map(|entry| entry.as_object().map_or(0, |map| map.len()))
-            .sum::<usize>();
-        assert_eq!(documented, ROUTES.len());
+        assert_openapi_matches_routes(ROUTES, &document);
     }
 
     #[test]
@@ -506,10 +784,8 @@ mod tests {
                 "{name} must be closed to unknown fields"
             );
             assert!(
-                component["required"]
-                    .as_array()
-                    .is_some_and(|r| !r.is_empty()),
-                "{name} must declare required fields"
+                component["required"].is_array(),
+                "{name} must declare a required field list"
             );
         }
     }
