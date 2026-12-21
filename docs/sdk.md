@@ -113,8 +113,10 @@ from `sdks/go`; see `sdks/go/README.md`.
 
 ## TypeScript client
 
-`sdks/typescript` is a dependency-free ESM client for Node 22.18 or newer (Node
-strips the TypeScript types at runtime, so no build step is needed).
+`sdks/typescript` is a dependency-free dual ESM and CommonJS client for Node
+22.18 or newer. The published package ships `dist/esm` and `dist/cjs` builds
+with declarations and an explicit `exports` map; deep imports are not part of
+the public API.
 
 ```ts
 import { ObservatoryClient, ApiError } from "@stellar-observatory/client";
@@ -129,14 +131,20 @@ const report = await client.inspect(wasm, false);
 console.log(report.wasm.artifact_sha256);
 ```
 
+```js
+const { ObservatoryClient, ApiError } = require("@stellar-observatory/client");
+```
+
 It exposes the same methods as the Rust client. Timeouts reject with
 `TimeoutError`, caller aborts with `AbortError`, and API failures with a typed
 `ApiError` carrying the stable `code`. Mutating requests accept a caller
 `idempotencyKey` (sent as `Idempotency-Key`) or `generateIdempotencyKey: true`,
 and opt-in `retry` handles `429`/`5xx`, transport failures, and bounded
 `Retry-After` with the same idempotency key reused across attempts. Models
-mirror `docs/schemas/` and the OpenAPI document. Run the tests with
-`node --test` from `sdks/typescript`; see `sdks/typescript/README.md`.
+mirror `docs/schemas/` and the OpenAPI document. Run the source tests with
+`node --test` (or `npm test`) from `sdks/typescript`; `npm run build` emits both
+module formats and `npm run test:package` runs the packaging smoke tests. See
+`sdks/typescript/README.md`.
 
 ## Python client
 

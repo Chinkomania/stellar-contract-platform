@@ -1,5 +1,8 @@
 # Security
 
+For assets, actors, trust boundaries, per-component STRIDE threats, and accepted
+residual risks, see the [threat model](threat-model.md).
+
 ## Model
 
 Stellar Contract Observatory treats every artifact, specification, event, and RPC

@@ -1,9 +1,18 @@
 # TypeScript client
 
-Typed ESM client for the Observatory REST API. It uses the platform `fetch`,
-`AbortController`, and `node:test`; it has no runtime or development
-dependencies and needs Node 22.18 or newer (Node strips the TypeScript types at
-runtime).
+Typed dual ESM and CommonJS client for the Observatory REST API. It uses the
+platform `fetch`, `AbortController`, and `node:test`; the published package has
+no runtime dependencies. Node.js 22.18 or newer is supported (`engines.node`
+is `>=22.18`); source tests rely on Node's built-in TypeScript stripping, while
+the published `dist/esm` and `dist/cjs` builds are plain JavaScript with
+declarations.
+
+The package exposes only its root entry point; deep imports are not part of the
+public API.
+
+## Module formats
+
+ESM:
 
 ```ts
 import { ObservatoryClient, ApiError } from "@stellar-observatory/client";
@@ -25,6 +34,15 @@ try {
   throw error;
 }
 ```
+
+CommonJS:
+
+```js
+const { ObservatoryClient, ApiError } = require("@stellar-observatory/client");
+```
+
+Both formats ship matching TypeScript declarations, and the package has no
+runtime dependencies on compiler or build tooling.
 
 Methods: `health`, `readiness`, `version`, `inspect`, `spec`, `diff`,
 `compatibility`, `fingerprint`, and `security`. Each accepts an optional
@@ -134,6 +152,24 @@ await client.createWebhook(
 The models in `src/models.ts` mirror the response shapes published in
 `docs/schemas/` and the OpenAPI document.
 
+## Build and packaging
+
+```bash
+cd sdks/typescript
+npm install
+npm run build
+npm run test:package
+```
+
+`npm run build` compiles `src/` twice with `tsc`, producing `dist/esm` with
+`.js` modules and declarations plus a `{"type":"module"}` marker, and
+`dist/cjs` with CommonJS modules and declarations plus a
+`{"type":"commonjs"}` marker. `prepack` runs the build, and the published
+tarball includes only `dist/` and `README.md`. `npm run test:package` rebuilds
+the package, runs the ESM/CommonJS packaging smoke tests (including a
+`npm pack --dry-run` whitelist check), and type-checks consumers of both module
+formats.
+
 ## Tests
 
 ```bash
@@ -144,7 +180,8 @@ node --test
 The tests use a loopback `node:http` mock and stubbed `fetch`, so they need no
 network access and no real API instance. They cover probes, API-key auth, typed
 error mapping, timeouts, caller aborts, idempotency keys, retries with injected
-delays, and malformed responses.
+delays, and malformed responses. `npm test` keeps running these source tests
+unchanged.
 
 ## Example
 

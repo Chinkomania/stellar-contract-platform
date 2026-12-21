@@ -23,6 +23,8 @@ Thumbs.db
 # Local artifacts
 dist/
 coverage/
+lcov.info
+*.lcov
 *.report.json
 
 # Fuzzing

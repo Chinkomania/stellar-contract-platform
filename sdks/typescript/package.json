@@ -1,18 +1,39 @@
 {
   "name": "@stellar-observatory/client",
   "version": "0.1.0",
-  "description": "Typed ESM client for the Stellar Contract Observatory REST API.",
+  "description": "Typed dual ESM and CommonJS client for the Stellar Contract Observatory REST API.",
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
   },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test"
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "test": "node --test",
+    "test:package": "npm run build && node --test smoke/packaging-smoke.mjs && tsc -p tsconfig.smoke.json",
+    "check:types": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
   },
   "license": "Apache-2.0"
 }

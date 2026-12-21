@@ -81,6 +81,24 @@ jobs:
           cd sdks/python
           python3 -m unittest discover -s tests -v
 
+  typescript-sdk:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/typescript
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.18.0"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run SDK tests against source
+        run: npm test
+      - name: Test ESM and CommonJS package builds
+        run: npm run test:package
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -114,11 +132,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2
         with:
-          tool: cargo-llvm-cov
+          # Pinned for reproducible coverage numbers across runs.
+          tool: cargo-llvm-cov@0.9.4
       - name: Generate coverage
+        env:
+          # Initial conservative floor. Raise it as workspace coverage improves;
+          # this is a regression gate, not a target to reach in one change.
+          COVERAGE_MIN_LINES: "50"
         run: |
           mkdir -p target/coverage
+          # --lib --bins --tests keeps doc tests, benches, and examples out of
+          # the run; fuzz/ is a separate crate and not a workspace member.
           cargo llvm-cov --workspace --all-features \
+            --lib --bins --tests \
             --lcov --output-path target/coverage/lcov.info
           cargo llvm-cov report --summary-only \
             | tee target/coverage/summary.txt
@@ -129,15 +155,9 @@ jobs:
             cat target/coverage/summary.txt
             echo '```'
             echo
-            echo "Coverage is reported but not enforced yet. See docs/testing.md."
+            echo "Workspace line coverage must be at least ${COVERAGE_MIN_LINES}%."
+            echo "Raise this floor as coverage improves. See docs/testing.md."
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Apply advisory coverage floor (non-blocking)
-        continue-on-error: true
-        env:
-          # Kept at zero until a baseline is agreed. Raise this value later;
-          # the step is non-blocking, so it never fails a pull request yet.
-          COVERAGE_ADVISORY_MIN_LINES: "0"
-        run: cargo llvm-cov report --fail-under-lines "$COVERAGE_ADVISORY_MIN_LINES"
       - name: Upload coverage artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -147,6 +167,10 @@ jobs:
             target/coverage/summary.txt
           if-no-files-found: error
           retention-days: 14
+      - name: Enforce coverage floor
+        env:
+          COVERAGE_MIN_LINES: "50"
+        run: cargo llvm-cov report --fail-under-lines "$COVERAGE_MIN_LINES"
 
   msrv:
     name: MSRV (1.88.0)
