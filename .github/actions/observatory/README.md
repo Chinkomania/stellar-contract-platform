@@ -13,7 +13,7 @@ against contract artifacts, writing a JSON report.
 | `report` | `observatory-report.json` | Path for the JSON report. |
 | `security` | `false` | Run bounded interface/artifact heuristics during inspect. |
 | `policy-file` | empty | Compatibility policy document inside the workspace; `compat` only. |
-| `failure-threshold` | empty | `strict` or `lenient` compatibility failure threshold; `compat` only. |
+| `failure-threshold` | empty | `strict`, `lenient`, or `additive` compatibility failure threshold; `compat` only. |
 | `repository` | `Tech-Cred/stellar-contract-platform` | Repository to install from when `path` is empty. |
 | `ref` | `main` | Git ref to install. |
 | `path` | empty | Local `observatory-cli` crate path; skips the git install. |

@@ -923,9 +923,10 @@ impl Api {
                 let policy = match body.policy.as_str() {
                     "strict" => CompatibilityPolicy::strict(),
                     "lenient" => CompatibilityPolicy::lenient(),
+                    "additive" => CompatibilityPolicy::additive(),
                     other => {
                         return Err(ApiError::bad_request(format!(
-                            "unknown policy `{other}`; expected strict or lenient"
+                            "unknown policy `{other}`; expected strict, lenient, or additive"
                         )))
                     }
                 };

@@ -37,8 +37,10 @@ X-API-Key: sco_<id>_<secret>
 Keys are random; only a SHA-256 hash is stored, and the hash is never returned.
 The plaintext is shown exactly once at creation. The default store is in memory;
 a `FileKeyStore` persists only ids, hashes, roles, labels, scopes, revocation
-state, and any rotation expiry, so keys survive a restart without ever writing
-the plaintext to disk.
+state, expiry metadata, and last-used timestamps, so keys survive a restart
+without ever writing the plaintext to disk. For compromise response and
+rotation, see the
+[API key compromise runbook](runbooks/api-key-compromise.md).
 
 ### Rotating a key
 
@@ -260,8 +262,8 @@ interface diff.
 
 ### `POST /api/v1/contracts/compatibility`
 Body: `{ "old_wasm_base64": "...", "new_wasm_base64": "...", "policy": "strict" }`.
-Returns the compatibility assessment. `policy` is `strict` (default) or
-`lenient`.
+Returns the compatibility assessment. `policy` is `strict` (default),
+`lenient`, or `additive`.
 
 ### `POST /api/v1/contracts/fingerprint`
 Body: `{ "wasm_base64": "..." }`. Returns artifact and interface fingerprints.
@@ -538,8 +540,8 @@ references and required fields stay in sync.
 
 ## Client SDKs
 
-Typed Rust, TypeScript, and Python clients live under
-`crates/observatory-client`, `sdks/typescript`, and `sdks/python`; see
+Typed Rust, Go, TypeScript, and Python clients live under
+`crates/observatory-client`, `sdks/go`, `sdks/typescript`, and `sdks/python`; see
 [`sdk.md`](sdk.md).
 
 ## Not included

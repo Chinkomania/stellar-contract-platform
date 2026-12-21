@@ -137,7 +137,7 @@ enum Command {
         old: PathBuf,
         /// Updated contract WASM, or `-` to read from stdin (not both).
         new: PathBuf,
-        /// Compatibility policy: `strict` or `lenient` (overrides the project config).
+        /// Compatibility policy: `strict`, `lenient`, or `additive` (overrides the project config).
         #[arg(long, conflicts_with = "policy_file")]
         policy: Option<String>,
         /// Compatibility policy document (`.yml`, `.yaml`, `.toml`, or `.json`).
@@ -856,9 +856,10 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 match policy.as_deref() {
                     Some("strict") => observatory_platform::CompatibilityPolicy::strict(),
                     Some("lenient") => observatory_platform::CompatibilityPolicy::lenient(),
+                    Some("additive") => observatory_platform::CompatibilityPolicy::additive(),
                     Some(other) => {
                         return Err(ObservatoryError::invalid(format!(
-                            "unknown policy `{other}`; expected strict or lenient"
+                            "unknown policy `{other}`; expected strict, lenient, or additive"
                         )))
                     }
                     None => project.compatibility_policy_for(cli.profile.as_deref())?,

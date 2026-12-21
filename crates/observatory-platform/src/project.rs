@@ -155,7 +155,7 @@ pub struct AnalysisSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompatibilitySection {
-    /// Policy name: `strict` or `lenient`.
+    /// Policy name: `strict`, `lenient`, or `additive`.
     #[serde(default = "default_policy")]
     pub policy: String,
 }
@@ -176,8 +176,9 @@ fn parse_compatibility_policy(name: &str) -> Result<crate::CompatibilityPolicy> 
     match name {
         "strict" => Ok(crate::CompatibilityPolicy::strict()),
         "lenient" => Ok(crate::CompatibilityPolicy::lenient()),
+        "additive" => Ok(crate::CompatibilityPolicy::additive()),
         other => Err(ObservatoryError::invalid(format!(
-            "unknown compatibility policy `{other}`; expected strict or lenient"
+            "unknown compatibility policy `{other}`; expected strict, lenient, or additive"
         ))),
     }
 }

@@ -139,7 +139,7 @@ deterministic analysis helper, not a security audit or certification.
 | `ref` | `main` | Git ref, tag, or commit to install. |
 | `path` | empty | Local `observatory-cli` crate path; skips the git install. |
 | `policy-file` | empty | Compatibility policy document inside the workspace (`compat` only); forwarded as `--policy-file`. |
-| `failure-threshold` | empty | Compatibility failure threshold `strict` or `lenient` (`compat` only); forwarded as `--policy`. Empty keeps the project/config default. |
+| `failure-threshold` | empty | Compatibility failure threshold `strict`, `lenient`, or `additive` (`compat` only); forwarded as `--policy`. Empty keeps the project/config default. |
 
 Outputs: `exit-code` (the CLI exit code) and `report` (the written path). A Rust
 toolchain is required; add `dtolnay/rust-toolchain` before the action.

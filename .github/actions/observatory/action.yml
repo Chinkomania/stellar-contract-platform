@@ -38,7 +38,7 @@ inputs:
     required: false
     default: ""
   failure-threshold:
-    description: "Compatibility failure threshold for compat: strict or lenient (forwarded as --policy). Empty keeps the project/default policy; cannot be combined with policy-file."
+    description: "Compatibility failure threshold for compat: strict, lenient, or additive (forwarded as --policy). Empty keeps the project/default policy; cannot be combined with policy-file."
     required: false
     default: ""
 
@@ -171,9 +171,9 @@ runs:
               exit 2
             fi
             case "$INPUT_FAILURE_THRESHOLD" in
-              ""|strict|lenient) ;;
+              ""|strict|lenient|additive) ;;
               *)
-                echo "::error::failure-threshold must be strict or lenient" >&2
+                echo "::error::failure-threshold must be strict, lenient, or additive" >&2
                 publish_summary 2 ""
                 exit 2
                 ;;

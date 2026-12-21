@@ -436,11 +436,11 @@ impl NetworkProfile {
         }
         if let Some(policy) = &self.policy {
             match policy.as_str() {
-                "strict" | "lenient" => {}
+                "strict" | "lenient" | "additive" => {}
                 other => {
                     return Err(ObservatoryError::invalid(format!(
                         "unknown compatibility policy `{other}` in profile; \
-                         expected strict or lenient"
+                         expected strict, lenient, or additive"
                     )))
                 }
             }
