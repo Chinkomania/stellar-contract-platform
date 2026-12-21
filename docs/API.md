@@ -361,6 +361,14 @@ Requires `manage_keys` (admin). Returns structured audit events with
 redacted with the standard secret-redaction pass, so they contain no secrets;
 key ids, job ids, and paths remain readable. The log itself is built to carry
 no secrets, and secrets and plaintext keys are never recorded.
+
+By default the log is an in-memory ring buffer capped at 1024 events. Set
+`api.audit_log.path` to enable opt-in durable persistence: redacted events are
+appended as JSON lines with rotation by `api.audit_log.max_file_bytes` or
+`api.audit_log.max_file_events`, retaining at most
+`api.audit_log.retained_files` files (including the active file). Persisted
+events are reloaded on startup. An invalid or unwritable path fails startup
+with an explicit error. See [configuration.md](configuration.md#audit-log-persistence).
 ### Webhook subscriptions
 
 Webhook registration requires `manage_webhooks` (the `maintainer` or `admin`
@@ -549,6 +557,7 @@ Typed Rust, Go, TypeScript, and Python clients live under
 - Deployment/verification endpoints over live RPC (blocked on the live
   transport, issue #13). `POST /api/v1/contracts/verify` is available with an
   offline fixture only.
-- Persistence of users, webhooks, jobs, or audit events across restarts.
-  API-key persistence is available through `FileKeyStore`; the default remains
-  in memory.
+- Persistence of users or jobs across restarts. API-key persistence is
+  available through `FileKeyStore`, webhook persistence through
+  `api.webhook_store_path`, and audit-event persistence through
+  `api.audit_log.path`; all three default to in memory.
