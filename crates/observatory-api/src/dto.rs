@@ -134,6 +134,16 @@ pub struct CreateKeyRequest {
     pub expires_at: Option<u64>,
 }
 
+/// Request body for rotating an API key.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RotateKeyRequest {
+    /// Optional grace period in seconds during which the old key remains valid.
+    /// Absent or zero revokes the old key immediately.
+    #[serde(default)]
+    pub grace_secs: Option<u64>,
+}
+
 /// Request body for creating a webhook subscription.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

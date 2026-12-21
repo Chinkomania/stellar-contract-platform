@@ -289,10 +289,14 @@ pub enum ApiErrorCode {
     MethodNotAllowed,
     /// Non-JSON content type.
     UnsupportedMediaType,
-    /// A feature is unsupported.
-    UnprocessableEntity,
+    /// The Accept header does not allow a supported response media type.
+    NotAcceptable,
     /// Rate limit exceeded.
     RateLimited,
+    /// The origin is not allowed by the CORS policy.
+    CorsOriginDenied,
+    /// An idempotency key was reused for a different request.
+    IdempotencyConflict,
     /// Server-side failure.
     Internal,
     /// Engine: invalid input.
@@ -326,8 +330,10 @@ impl ApiErrorCode {
             "not_found" => ApiErrorCode::NotFound,
             "method_not_allowed" => ApiErrorCode::MethodNotAllowed,
             "unsupported_media_type" => ApiErrorCode::UnsupportedMediaType,
-            "unprocessable_entity" => ApiErrorCode::UnprocessableEntity,
+            "not_acceptable" => ApiErrorCode::NotAcceptable,
             "rate_limited" => ApiErrorCode::RateLimited,
+            "cors_origin_denied" => ApiErrorCode::CorsOriginDenied,
+            "idempotency_conflict" => ApiErrorCode::IdempotencyConflict,
             "internal" => ApiErrorCode::Internal,
             "invalid_input" => ApiErrorCode::InvalidInput,
             "decode" => ApiErrorCode::Decode,
@@ -351,8 +357,10 @@ impl ApiErrorCode {
             ApiErrorCode::NotFound => "not_found",
             ApiErrorCode::MethodNotAllowed => "method_not_allowed",
             ApiErrorCode::UnsupportedMediaType => "unsupported_media_type",
-            ApiErrorCode::UnprocessableEntity => "unprocessable_entity",
+            ApiErrorCode::NotAcceptable => "not_acceptable",
             ApiErrorCode::RateLimited => "rate_limited",
+            ApiErrorCode::CorsOriginDenied => "cors_origin_denied",
+            ApiErrorCode::IdempotencyConflict => "idempotency_conflict",
             ApiErrorCode::Internal => "internal",
             ApiErrorCode::InvalidInput => "invalid_input",
             ApiErrorCode::Decode => "decode",

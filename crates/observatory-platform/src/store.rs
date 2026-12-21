@@ -21,6 +21,7 @@ use crate::auth::{
     LAST_USED_PERSIST_INTERVAL_SECS,
 };
 use crate::rbac::{Permission, Role};
+use crate::security_events::AuthFailureReason;
 
 /// On-disk format version.
 pub const STORE_VERSION: u32 = 1;
@@ -278,6 +279,19 @@ impl KeyStore for FileKeyStore {
         changed
     }
 
+    fn rotate(
+        &mut self,
+        id: &str,
+        grace_secs: Option<u64>,
+        now_secs: u64,
+    ) -> Result<Option<(String, ApiKeyRecord)>> {
+        let result = self.inner.rotate(id, grace_secs, now_secs)?;
+        if result.is_some() {
+            self.persist()?;
+        }
+        Ok(result)
+    }
+
     fn authenticate(&self, provided: &str) -> Option<Principal> {
         let now_secs = current_unix_secs();
         let principal = self.inner.authenticate_at(provided, now_secs)?;
@@ -297,6 +311,26 @@ impl KeyStore for FileKeyStore {
         now_secs: u64,
     ) -> std::result::Result<Principal, AuthenticationFailure> {
         let principal = self.inner.authenticate_check(provided, now_secs)?;
+        self.persist_last_used_if_due(now_secs);
+        Ok(principal)
+    }
+
+    fn authenticate_detailed(
+        &self,
+        provided: &str,
+    ) -> std::result::Result<Principal, AuthFailureReason> {
+        let now_secs = current_unix_secs();
+        let principal = self.inner.authenticate_detailed_at(provided, now_secs)?;
+        self.persist_last_used_if_due(now_secs);
+        Ok(principal)
+    }
+
+    fn authenticate_detailed_at(
+        &self,
+        provided: &str,
+        now_secs: u64,
+    ) -> std::result::Result<Principal, AuthFailureReason> {
+        let principal = self.inner.authenticate_detailed_at(provided, now_secs)?;
         self.persist_last_used_if_due(now_secs);
         Ok(principal)
     }
@@ -396,6 +430,90 @@ mod tests {
             .list()
             .iter()
             .any(|key| key.id == record.id && key.scopes.is_some()));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rotation_and_grace_survive_a_reopen() {
+        let path = temp_path();
+        let (old_plaintext, new_plaintext, old_id, new_id) = {
+            let mut store = FileKeyStore::open(&path).unwrap();
+            let (old_plaintext, old_record) = store.generate(Role::Admin, "ops", None).unwrap();
+            let (new_plaintext, new_record) = store
+                .rotate(&old_record.id, Some(120), 1_000)
+                .unwrap()
+                .expect("live key rotates");
+            (old_plaintext, new_plaintext, old_record.id, new_record.id)
+        };
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&old_plaintext));
+        assert!(!text.contains(&new_plaintext));
+        assert!(text.contains("\"expires_at\": 1120"));
+
+        let reopened = FileKeyStore::open(&path).unwrap();
+        let old = reopened
+            .list()
+            .into_iter()
+            .find(|record| record.id == old_id)
+            .unwrap();
+        assert_eq!(old.expires_at, Some(1_120));
+        assert!(!old.revoked);
+        assert!(reopened.authenticate_at(&old_plaintext, 1_119).is_some());
+        assert!(reopened.authenticate_at(&old_plaintext, 1_120).is_none());
+        let principal = reopened.authenticate_at(&new_plaintext, 1_120).unwrap();
+        assert_eq!(principal.key_id, new_id);
+        assert_eq!(principal.role, Role::Admin);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rotation_without_grace_persists_old_key_revocation() {
+        let path = temp_path();
+        let (old_plaintext, new_plaintext) = {
+            let mut store = FileKeyStore::open(&path).unwrap();
+            let (old_plaintext, old_record) = store.generate(Role::Developer, "ci", None).unwrap();
+            let (new_plaintext, _) = store
+                .rotate(&old_record.id, None, 100)
+                .unwrap()
+                .expect("live key rotates");
+            assert!(store.authenticate(&old_plaintext).is_none());
+            (old_plaintext, new_plaintext)
+        };
+
+        let reopened = FileKeyStore::open(&path).unwrap();
+        assert!(reopened.authenticate(&old_plaintext).is_none());
+        assert!(reopened.authenticate(&new_plaintext).is_some());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn loads_legacy_records_without_expires_at() {
+        let path = temp_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let secret = "legacysecret";
+        let hash = observatory_core::hash::sha256_hex(secret.as_bytes());
+        let document = serde_json::json!({
+            "version": STORE_VERSION,
+            "keys": [{
+                "id": "legacy",
+                "hash": hash,
+                "role": "viewer",
+                "label": "legacy",
+                "revoked": false
+            }]
+        });
+        fs::write(&path, document.to_string()).unwrap();
+
+        let store = FileKeyStore::open(&path).unwrap();
+        let principal = store.authenticate("sco_legacy_legacysecret").unwrap();
+        assert_eq!(principal.key_id, "legacy");
+        assert!(store.list()[0].expires_at.is_none());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
