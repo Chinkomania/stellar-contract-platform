@@ -146,6 +146,35 @@ impl CompatibilityPolicy {
         Self { rules }
     }
 
+    /// An additive-only policy.
+    ///
+    /// Additions (new functions, types, and events) are compatible, while every
+    /// removal or modification of an existing public surface is breaking. This
+    /// is the evolution contract for consumers that can tolerate new surface
+    /// but not changed or removed surface; it is recorded as a distinct preset
+    /// even though its rule values currently match [`CompatibilityPolicy::strict`].
+    #[must_use]
+    pub fn additive() -> Self {
+        let mut rules: BTreeMap<ChangeKind, ChangeAction> = ChangeKind::ALL
+            .into_iter()
+            .map(|kind| (kind, ChangeAction::Note))
+            .collect();
+        for kind in [
+            ChangeKind::FunctionRemoved,
+            ChangeKind::FunctionChanged,
+            ChangeKind::FunctionRenamed,
+            ChangeKind::TypeRemoved,
+            ChangeKind::TypeRenamed,
+            ChangeKind::TypeChanged,
+            ChangeKind::EventRemoved,
+            ChangeKind::EventRenamed,
+            ChangeKind::EventChanged,
+        ] {
+            rules.insert(kind, ChangeAction::Breaking);
+        }
+        Self { rules }
+    }
+
     /// A lenient policy that treats all changes as non-breaking notes.
     ///
     /// This is useful only when downstream consumers are known to tolerate any
@@ -444,6 +473,84 @@ mod tests {
         let new = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U64)])]);
         assert_eq!(
             assess(&old, &new, CompatibilityPolicy::default()).status,
+            CompatibilityStatus::Incompatible
+        );
+    }
+
+    #[test]
+    fn additive_policy_classifies_every_change_kind() {
+        use ChangeKind::*;
+        let policy = CompatibilityPolicy::additive();
+        for (kind, breaking) in [
+            (FunctionAdded, false),
+            (TypeAdded, false),
+            (EventAdded, false),
+            (FunctionRemoved, true),
+            (FunctionRenamed, true),
+            (FunctionChanged, true),
+            (TypeRemoved, true),
+            (TypeRenamed, true),
+            (TypeChanged, true),
+            (EventRemoved, true),
+            (EventRenamed, true),
+            (EventChanged, true),
+        ] {
+            assert_eq!(
+                policy.is_breaking(kind),
+                breaking,
+                "unexpected classification for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn additive_policy_accepts_additions_of_every_kind() {
+        let old = interface(vec![
+            spec_function("f", &[], None),
+            spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
+            spec_event("e", &[], &[]),
+        ]);
+        let new = interface(vec![
+            spec_function("f", &[], None),
+            spec_function("g", &[], None),
+            spec_struct("S", &[("a", ScSpecTypeDef::U32)]),
+            spec_struct("T", &[("b", ScSpecTypeDef::U32)]),
+            spec_event("e", &[], &[]),
+            spec_event("e2", &[], &[]),
+        ]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::additive());
+        assert_eq!(assessment.status, CompatibilityStatus::Compatible);
+        assert!(assessment.reasons.iter().all(|reason| !reason.breaking));
+    }
+
+    #[test]
+    fn additive_policy_rejects_removals_and_modifications() {
+        let removals = interface(vec![
+            spec_function("a", &[], None),
+            spec_event("e", &[], &[]),
+        ]);
+        let removed = assess(
+            &removals,
+            &interface(vec![spec_function("a", &[], None)]),
+            CompatibilityPolicy::additive(),
+        );
+        assert_eq!(removed.status, CompatibilityStatus::Incompatible);
+        assert!(removed
+            .reasons
+            .iter()
+            .any(|r| r.breaking && r.path == "event::e"));
+
+        let old_type = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U32)])]);
+        let changed_type = interface(vec![spec_struct("S", &[("a", ScSpecTypeDef::U64)])]);
+        assert_eq!(
+            assess(&old_type, &changed_type, CompatibilityPolicy::additive()).status,
+            CompatibilityStatus::Incompatible
+        );
+
+        let old_fn = interface(vec![spec_function("f", &[("x", ScSpecTypeDef::U32)], None)]);
+        let changed_fn = interface(vec![spec_function("f", &[("x", ScSpecTypeDef::U64)], None)]);
+        assert_eq!(
+            assess(&old_fn, &changed_fn, CompatibilityPolicy::additive()).status,
             CompatibilityStatus::Incompatible
         );
     }

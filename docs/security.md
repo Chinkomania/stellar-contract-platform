@@ -59,6 +59,7 @@ keep anchors stable when renaming headings.
 | <a id="artifact.metadata-without-contract-spec"></a>`artifact.metadata-without-contract-spec` | WARN | yes | Soroban metadata with no `contractspecv0` section means the embedded build metadata does not describe an inspectable interface. | Some toolchains may emit metadata before the spec. |
 | <a id="artifact.metadata-without-code"></a>`artifact.metadata-without-code` | WARN | yes | Metadata claims a Soroban build but the module has no code section, so the artifact cannot be the built contract. | Metadata-only artifacts are reported even when intentionally produced. |
 | <a id="artifact.duplicate-metadata-section"></a>`artifact.duplicate-metadata-section` | WARN | yes | More than one `contractmetav0`/`contractenvmetav0` section makes the effective metadata parser-dependent. | Reports each duplicated section name once; it does not compare section contents. |
+| <a id="artifact.unbounded-memory"></a>`artifact.unbounded-memory` | WARN | yes | A defined linear memory with no maximum page limit can grow until the host or runtime limit is reached, so its resource envelope is not bounded by the artifact. | Checks defined memories in module order (one finding per memory, named by index); imported memories are not listed in `WasmReport.memories`, and `memory64` memories are reported by `artifact.memory64` instead of being double-reported. |
 
 All rules read only the in-memory interface or `WasmReport`, use bounded
 iteration over already-parsed collections, and are deterministic. Duplicate
@@ -228,6 +229,12 @@ inconsistencies and is **not** a security certification.
 - Validating that a deployed contract is safe.
 - Trusting or authenticating RPC endpoints (live request authentication is not
   implemented).
+
+## Incident response
+
+For compromised API keys or webhook signing secrets, follow the
+[API key and webhook secret compromise runbook](runbooks/api-key-compromise.md)
+for detection, containment, rotation, verification, and follow-up.
 
 ## Reporting
 
