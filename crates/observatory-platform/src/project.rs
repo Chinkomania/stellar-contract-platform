@@ -226,6 +226,9 @@ pub struct ApiSection {
     /// Defensive response headers sent on every API response.
     #[serde(default)]
     pub security_headers: crate::config::SecurityHeadersConfig,
+    /// Optional durable audit log configuration.
+    #[serde(default)]
+    pub audit_log: crate::config::AuditLogConfig,
 }
 
 fn default_true() -> bool {
@@ -242,6 +245,7 @@ impl Default for ApiSection {
             webhook_store_path: None,
             trusted_proxies: crate::config::TrustedProxyConfig::default(),
             security_headers: crate::config::SecurityHeadersConfig::default(),
+            audit_log: crate::config::AuditLogConfig::default(),
         }
     }
 }
@@ -610,6 +614,7 @@ impl ProjectConfig {
         self.rpc_max_response_bytes()?;
         self.trusted_proxies().validate()?;
         self.security_headers().validate()?;
+        self.audit_log().validate()?;
         self.ci.failure_statuses()?;
         validate_api_route_keys(self.api.route_limits.keys().map(String::as_str))?;
         for (name, profile) in &self.profiles {
@@ -736,6 +741,12 @@ impl ProjectConfig {
     #[must_use]
     pub fn security_headers(&self) -> crate::config::SecurityHeadersConfig {
         self.api.security_headers.clone()
+    }
+
+    /// Resolve the durable audit log configuration.
+    #[must_use]
+    pub fn audit_log(&self) -> crate::config::AuditLogConfig {
+        self.api.audit_log.clone()
     }
 
     /// Resolve the rate-limit configuration.

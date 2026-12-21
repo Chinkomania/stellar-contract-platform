@@ -1285,16 +1285,17 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     .map(std::path::Path::to_path_buf),
                 trusted_proxies: project.trusted_proxies(),
                 security_headers: project.security_headers(),
+                audit_log: project.audit_log(),
             };
             let webhooks = match &config.webhook_store_path {
                 Some(path) => observatory_platform::WebhookStore::open(path)?,
                 None => observatory_platform::WebhookStore::new(),
             };
-            let api = observatory_api::Api::with_stores(
+            let api = observatory_api::Api::open(
                 config,
                 Box::new(observatory_platform::ApiKeyStore::new()),
                 webhooks,
-            );
+            )?;
             for spec in keys {
                 let (role, plaintext) = spec.split_once(':').ok_or_else(|| {
                     ObservatoryError::invalid(format!("--key must be ROLE:KEY, got `{spec}`"))

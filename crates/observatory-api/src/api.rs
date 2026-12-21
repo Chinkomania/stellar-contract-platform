@@ -9,7 +9,6 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-use observatory_core::error::redact_secrets;
 use observatory_core::hash::sha256_hex;
 use observatory_core::{
     Network, ObservatoryError, Result as CoreResult, SCHEMA_VERSION, TOOL_NAME,
@@ -204,18 +203,45 @@ impl Api {
     /// Create an API backed by explicit key and webhook stores.
     ///
     /// Use [`observatory_platform::WebhookStore::open`] to persist webhook
-    /// subscriptions across restarts.
+    /// subscriptions across restarts. If durable audit logging is configured,
+    /// an audit log startup failure panics with a clear message; prefer
+    /// [`Api::open`] when configuration errors must be handled gracefully.
     #[must_use]
     pub fn with_stores(
         config: PlatformConfig,
         keys: Box<dyn KeyStore>,
         webhooks: WebhookStore,
     ) -> Self {
+        Self::open(config, keys, webhooks)
+            .unwrap_or_else(|error| panic!("cannot initialize API audit log: {error}"))
+    }
+
+    /// Create an API backed by explicit key and webhook stores, returning a
+    /// clear error if the configured audit log cannot be opened.
+    ///
+    /// When `config.audit_log.path` is configured, existing events are loaded
+    /// so they survive restarts. With no path configured the audit log remains
+    /// in memory.
+    pub fn open(
+        config: PlatformConfig,
+        keys: Box<dyn KeyStore>,
+        webhooks: WebhookStore,
+    ) -> CoreResult<Self> {
+        let audit = AuditLog::open(&config.audit_log)?;
+        Ok(Self::from_stores(config, keys, webhooks, audit))
+    }
+
+    fn from_stores(
+        config: PlatformConfig,
+        keys: Box<dyn KeyStore>,
+        webhooks: WebhookStore,
+        audit: AuditLog,
+    ) -> Self {
         let limiter = RateLimiter::new(config.rate_limit);
         Api {
             observatory: Observatory::new(),
             keys: RwLock::new(keys),
-            audit: RwLock::new(AuditLog::default()),
+            audit: RwLock::new(audit),
             jobs: RwLock::new(JobQueue::new(2)),
             webhooks: RwLock::new(webhooks),
             limiter,
@@ -239,14 +265,7 @@ impl Api {
     fn redacted_audit_events(&self) -> Vec<AuditEvent> {
         self.audit_events()
             .into_iter()
-            .map(|mut event| {
-                event.actor = event.actor.map(|value| redact_secrets(&value));
-                event.action = redact_secrets(&event.action);
-                event.resource = redact_secrets(&event.resource);
-                event.outcome = redact_secrets(&event.outcome);
-                event.request_id = event.request_id.map(|value| redact_secrets(&value));
-                event
-            })
+            .map(|event| event.redacted())
             .collect()
     }
 
@@ -259,12 +278,16 @@ impl Api {
         request_id: Option<String>,
         timestamp: u64,
     ) {
-        self.audit
+        let result = self
+            .audit
             .write()
             .expect("audit log poisoned")
-            .record(AuditEvent::new(
+            .try_record(AuditEvent::new(
                 timestamp, actor, action, resource, outcome, request_id,
             ));
+        if let Err(error) = result {
+            tracing::error!(action, error = %error, "failed to persist audit event");
+        }
     }
 
     /// The active configuration.
@@ -2433,6 +2456,61 @@ mod tests {
         let listed_body = String::from_utf8_lossy(&listed.body);
         assert!(listed_body.contains(&id));
         assert!(!listed_body.contains(&secret));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_backed_audit_events_survive_api_restart_and_fail_clearly() {
+        let dir =
+            std::env::temp_dir().join(format!("observatory-api-audit-{}", std::process::id()));
+        let path = dir.join("audit.jsonl");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = PlatformConfig {
+            audit_log: observatory_platform::AuditLogConfig {
+                path: Some(path.clone()),
+                max_file_bytes: 4096,
+                max_file_events: 2,
+                retained_files: 2,
+            },
+            ..PlatformConfig::default()
+        };
+
+        {
+            let api = Api::open(
+                config.clone(),
+                Box::new(ApiKeyStore::new()),
+                WebhookStore::new(),
+            )
+            .unwrap();
+            let _ = api.generate_key(Role::Admin, "admin").unwrap();
+            let _ = api.generate_key(Role::Viewer, "viewer").unwrap();
+            let _ = api.generate_key(Role::Developer, "dev").unwrap();
+        }
+
+        let api = Api::open(config, Box::new(ApiKeyStore::new()), WebhookStore::new()).unwrap();
+        let events = api.audit_events();
+        assert!(events.len() >= 2, "persisted events must survive restart");
+        assert!(events.iter().all(|event| event.action == "key.create"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("key.create"));
+
+        let bad_config = PlatformConfig {
+            audit_log: observatory_platform::AuditLogConfig {
+                path: Some(dir.clone()),
+                ..observatory_platform::AuditLogConfig::default()
+            },
+            ..PlatformConfig::default()
+        };
+        let error = Api::open(
+            bad_config,
+            Box::new(ApiKeyStore::new()),
+            WebhookStore::new(),
+        )
+        .err()
+        .expect("a directory path must fail startup");
+        assert!(error.to_string().contains("audit log"), "{error}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
