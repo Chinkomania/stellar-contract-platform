@@ -91,6 +91,10 @@ api:
     /api/v1/contracts/inspect:
       limit: 10
       window_secs: 60
+  key_limits:
+    abcdef0123456789:
+      limit: 60
+      window_secs: 60
   cors:
     allowed_origins:
       - https://app.example.com

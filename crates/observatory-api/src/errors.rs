@@ -83,6 +83,12 @@ pub const ERROR_CATALOG: &[ErrorCatalogEntry] = &[
         retryable: false,
     },
     ErrorCatalogEntry {
+        code: "key_expired",
+        status: 401,
+        description: "The API key has expired.",
+        retryable: false,
+    },
+    ErrorCatalogEntry {
         code: "forbidden",
         status: 403,
         description: "The API key lacks the required permission.",

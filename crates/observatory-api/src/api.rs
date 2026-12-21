@@ -17,8 +17,8 @@ use observatory_core::{
 use observatory_output::report;
 use observatory_platform::{
     authorize_with_scopes, validate_scopes, ApiKeyRecord, ApiKeyStore, AuditEvent, AuditLog,
-    CompatibilityPolicy, JobQueue, KeyStore, Observatory, Permission, PlatformConfig, Principal,
-    RateLimiter, Role, WebhookEvent, WebhookStore,
+    AuthenticationFailure, CompatibilityPolicy, JobQueue, KeyStore, Observatory, Permission,
+    PlatformConfig, Principal, RateLimiter, Role, WebhookEvent, WebhookStore,
 };
 use observatory_rpc::{Endpoint, MockTransport, RpcClient};
 use serde::Serialize;
@@ -368,16 +368,29 @@ impl Api {
             self.counter.fetch_add(1, Ordering::Relaxed) + 1
         );
         self.metrics.record_request();
-        let principal = self.principal(request);
+        let (principal, auth_error) = match self.principal(request, now_secs) {
+            Ok(principal) => (principal, None),
+            Err(error) => (None, Some(error)),
+        };
         let rate_key = principal
             .as_ref()
             .map(|principal| principal.key_id.clone())
             .unwrap_or_else(|| format!("client:{client_id}"));
         // Each route keeps its own window so a strict analysis limit cannot
-        // starve cheap health checks for the same caller.
+        // starve cheap health checks for the same caller. Route/global limits
+        // are checked first; a configured per-key limit is then checked in a
+        // separate per-key window and its decision supplies the headers.
         let route_key = format!("{rate_key}|{}", request.path);
-        let limit = self.config.rate_limit_for(&request.path);
-        let decision = self.limiter.check_with(limit, &route_key, now_secs);
+        let route_limit = self.config.rate_limit_for(&request.path);
+        let mut decision = self.limiter.check_with(route_limit, &route_key, now_secs);
+        if decision.allowed {
+            if let Some(principal) = &principal {
+                if let Some(key_limit) = self.config.key_limit_for(&principal.key_id) {
+                    let key_window = format!("key:{}", principal.key_id);
+                    decision = self.limiter.check_with(key_limit, &key_window, now_secs);
+                }
+            }
+        }
         let actor = principal.as_ref().map(|principal| principal.key_id.clone());
         let idempotency_owner = actor
             .clone()
@@ -394,7 +407,9 @@ impl Api {
             );
         }
 
-        let mut response = if !decision.allowed {
+        let mut response = if let Some(error) = &auth_error {
+            error_response(error)
+        } else if !decision.allowed {
             error_response(&ApiError::new("rate_limited", "rate limit exceeded"))
         } else if request.method == "OPTIONS" {
             self.preflight(request)
@@ -612,18 +627,23 @@ impl Api {
         headers
     }
 
-    fn principal(&self, request: &Request) -> Option<Principal> {
-        let provided = request
-            .header("x-api-key")
-            .map(str::to_string)
-            .or_else(|| {
-                request
-                    .header("authorization")
-                    .and_then(|value| value.strip_prefix("Bearer "))
-                    .map(str::to_string)
-            })?;
+    fn principal(&self, request: &Request, now_secs: u64) -> Result<Option<Principal>, ApiError> {
+        let Some(provided) = request.header("x-api-key").map(str::to_string).or_else(|| {
+            request
+                .header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::to_string)
+        }) else {
+            return Ok(None);
+        };
         let keys = self.keys.read().expect("key store poisoned");
-        keys.authenticate(&provided)
+        match keys.authenticate_check(&provided, now_secs) {
+            Ok(principal) => Ok(Some(principal)),
+            Err(AuthenticationFailure::Expired) => {
+                Err(ApiError::new("key_expired", "the API key has expired"))
+            }
+            Err(AuthenticationFailure::Invalid | AuthenticationFailure::Revoked) => Ok(None),
+        }
     }
 
     fn require(
@@ -715,9 +735,16 @@ impl Api {
                 }
                 let role = Role::from_str(&body.role).map_err(ApiError::bad_request)?;
                 let scopes = parse_scopes(role, body.scopes.as_deref())?;
+                if let Some(expires_at) = body.expires_at {
+                    if expires_at <= now_secs {
+                        return Err(ApiError::bad_request(
+                            "expires_at must be in the future (epoch seconds)",
+                        ));
+                    }
+                }
                 let (plaintext, record) = {
                     let mut keys = self.keys.write().expect("key store poisoned");
-                    keys.generate(role, &body.label, scopes)
+                    keys.generate_with_expiry(role, &body.label, scopes, body.expires_at)
                         .map_err(ApiError::from)?
                 };
                 Ok(response(
@@ -728,6 +755,8 @@ impl Api {
                         "role": record.role,
                         "scopes": record.scopes,
                         "label": record.label,
+                        "last_used_at": record.last_used_at,
+                        "expires_at": record.expires_at,
                         "plaintext": plaintext,
                         "note": "the plaintext key is shown once and cannot be retrieved again",
                     }),
