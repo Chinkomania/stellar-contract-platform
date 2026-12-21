@@ -10,9 +10,61 @@
 //! * `7` verification mismatch
 //! * `8` verification was inconclusive
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+thread_local! {
+    static REPORT_OUTPUT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Route primary report output either to an in-memory buffer (when `--output`
+/// is active) or to stdout. Diagnostics never pass through here.
+fn write_report(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    REPORT_OUTPUT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(buffer) = slot.as_mut() {
+            let _ = buffer.write_fmt(args);
+        } else {
+            let _ = std::io::stdout().write_fmt(args);
+        }
+    });
+}
+
+fn write_report_bytes(bytes: &[u8]) {
+    use std::io::Write;
+    REPORT_OUTPUT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(buffer) = slot.as_mut() {
+            let _ = buffer.write_all(bytes);
+        } else {
+            let _ = std::io::stdout().write_all(bytes);
+        }
+    });
+}
+
+fn begin_report_capture() {
+    REPORT_OUTPUT.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+fn take_report_capture() -> Option<Vec<u8>> {
+    REPORT_OUTPUT.with(|slot| slot.borrow_mut().take())
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        $crate::write_report(format_args!($($arg)*));
+    }};
+}
+
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        $crate::write_report(format_args!($($arg)*));
+        $crate::write_report(format_args!("\n"));
+    }};
+}
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
@@ -63,6 +115,10 @@ struct Cli {
     /// Suppress non-essential output.
     #[arg(short, long, global = true)]
     quiet: bool,
+
+    /// Write the primary command report atomically to FILE instead of stdout.
+    #[arg(long, global = true, value_name = "FILE")]
+    output: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -626,16 +682,41 @@ fn main() -> ExitCode {
     } else {
         cli.format.into()
     };
+    if cli.output.is_some() {
+        begin_report_capture();
+    }
     match run(&cli, format, junit) {
-        Ok(code) => ExitCode::from(code.code()),
+        Ok(code) => {
+            if let Some(path) = &cli.output {
+                let buffered = take_report_capture().unwrap_or_default();
+                if let Err(error) = write_output_atomically(path, &buffered) {
+                    emit_error_to(format, &error, true);
+                    return ExitCode::from(error.exit_code().code());
+                }
+            }
+            ExitCode::from(code.code())
+        }
         Err(error) => {
-            emit_error(format, &error);
+            let _ = take_report_capture();
+            if cli.output.is_some() {
+                emit_error_to(format, &error, true);
+            } else {
+                emit_error(format, &error);
+            }
             ExitCode::from(error.exit_code().code())
         }
     }
 }
 
 fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> {
+    if let Some(path) = &cli.output {
+        if matches!(&cli.command, Command::Api(ApiCommand::Serve { .. })) {
+            return Err(ObservatoryError::invalid(
+                "`--output` is not supported for `api serve`",
+            ));
+        }
+        validate_output_path(path)?;
+    }
     if cli.compact && format != OutputFormat::Json {
         return Err(ObservatoryError::invalid(
             "--compact requires JSON output (`--json` or `--format json`)",
@@ -1382,7 +1463,9 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
         Command::Completions { shell } => {
             let mut command = Cli::command();
             let name = command.get_name().to_string();
-            clap_complete::generate(*shell, &mut command, name, &mut std::io::stdout());
+            let mut buffer = Vec::new();
+            clap_complete::generate(*shell, &mut command, name, &mut buffer);
+            write_report_bytes(&buffer);
             Ok(ObservatoryExit::Success)
         }
     }
@@ -1643,15 +1726,133 @@ fn emit<T: Serialize>(
 }
 
 fn emit_error(format: OutputFormat, error: &ObservatoryError) {
+    emit_error_to(format, error, false);
+}
+
+fn emit_error_to(format: OutputFormat, error: &ObservatoryError, to_stderr: bool) {
     match format {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                ErrorReport::from_error(error).to_json().unwrap_or_default()
-            );
+            let rendered = ErrorReport::from_error(error).to_json().unwrap_or_default();
+            if to_stderr {
+                eprintln!("{rendered}");
+            } else {
+                println!("{rendered}");
+            }
         }
         OutputFormat::Human | OutputFormat::Sarif => eprintln!("error: {error}"),
     }
+}
+
+/// Validate a `--output` target before doing any work. Rejects directories,
+/// symlinks (to avoid following them unexpectedly), and paths without a file
+/// name.
+fn validate_output_path(path: &Path) -> Result<()> {
+    if path.file_name().is_none() {
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("output path `{}` does not name a file", path.display()),
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(ObservatoryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("output path `{}` is a directory", path.display()),
+            )));
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(ObservatoryError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "output path `{}` is a symbolic link; refusing to write through it",
+                    path.display()
+                ),
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ObservatoryError::Io(std::io::Error::new(
+                error.kind(),
+                format!("cannot inspect output path `{}`: {error}", path.display()),
+            )));
+        }
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match std::fs::metadata(parent) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(ObservatoryError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("output directory `{}` is not a directory", parent.display()),
+                )));
+            }
+            Err(error) => {
+                return Err(ObservatoryError::Io(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "output directory `{}` is unavailable: {error}",
+                        parent.display()
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path`: stream to a unique temporary file in the
+/// target directory, then rename into place. Any failure removes the temporary
+/// file and leaves an existing target untouched.
+fn write_output_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    validate_output_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().map_or_else(
+        || "output".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.flush()
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot write output `{}`: {error}", path.display()),
+        )));
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ObservatoryError::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot replace output `{}`: {error}", path.display()),
+        )));
+    }
+    Ok(())
 }
 
 /// Report a non-fatal failure on stderr without disturbing the JSON report on
