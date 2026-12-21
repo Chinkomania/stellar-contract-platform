@@ -220,6 +220,9 @@ pub struct ApiSection {
     /// Optional file path for persistent webhook subscriptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Optional file path for persistent background job state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_store_path: Option<PathBuf>,
     /// Reverse proxies whose forwarding headers are trusted.
     #[serde(default)]
     pub trusted_proxies: crate::config::TrustedProxyConfig,
@@ -240,6 +243,7 @@ impl Default for ApiSection {
             route_limits: BTreeMap::new(),
             cors: CorsSection::default(),
             webhook_store_path: None,
+            job_store_path: None,
             trusted_proxies: crate::config::TrustedProxyConfig::default(),
             security_headers: crate::config::SecurityHeadersConfig::default(),
         }
@@ -772,6 +776,12 @@ impl ProjectConfig {
     #[must_use]
     pub fn webhook_store_path(&self) -> Option<&Path> {
         self.api.webhook_store_path.as_deref()
+    }
+
+    /// Resolve the job store file path, if configured.
+    #[must_use]
+    pub fn job_store_path(&self) -> Option<&Path> {
+        self.api.job_store_path.as_deref()
     }
 
     /// Resolve the default network label, if configured.

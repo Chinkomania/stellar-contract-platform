@@ -204,19 +204,47 @@ impl Api {
     /// Create an API backed by explicit key and webhook stores.
     ///
     /// Use [`observatory_platform::WebhookStore::open`] to persist webhook
-    /// subscriptions across restarts.
+    /// subscriptions across restarts. When
+    /// [`PlatformConfig::job_store_path`](observatory_platform::PlatformConfig)
+    /// is set, the job queue is opened from that file as well; otherwise it
+    /// stays in memory.
     #[must_use]
     pub fn with_stores(
         config: PlatformConfig,
         keys: Box<dyn KeyStore>,
         webhooks: WebhookStore,
     ) -> Self {
+        let jobs = match &config.job_store_path {
+            Some(path) => JobQueue::open(2, path).unwrap_or_else(|error| {
+                tracing::error!(
+                    %error,
+                    path = %path.display(),
+                    "cannot open job store; falling back to in-memory queue"
+                );
+                JobQueue::new(2)
+            }),
+            None => JobQueue::new(2),
+        };
+        Self::with_stores_and_jobs(config, keys, webhooks, jobs)
+    }
+
+    /// Create an API backed by explicit key, webhook, and job stores.
+    ///
+    /// Use [`observatory_platform::JobQueue::open`] to persist job metadata
+    /// and results across restarts.
+    #[must_use]
+    pub fn with_stores_and_jobs(
+        config: PlatformConfig,
+        keys: Box<dyn KeyStore>,
+        webhooks: WebhookStore,
+        jobs: JobQueue,
+    ) -> Self {
         let limiter = RateLimiter::new(config.rate_limit);
         Api {
             observatory: Observatory::new(),
             keys: RwLock::new(keys),
             audit: RwLock::new(AuditLog::default()),
-            jobs: RwLock::new(JobQueue::new(2)),
+            jobs: RwLock::new(jobs),
             webhooks: RwLock::new(webhooks),
             limiter,
             config,
@@ -2433,6 +2461,56 @@ mod tests {
         let listed_body = String::from_utf8_lossy(&listed.body);
         assert!(listed_body.contains(&id));
         assert!(!listed_body.contains(&secret));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_backed_jobs_survive_api_restart() {
+        let dir = std::env::temp_dir().join(format!("observatory-api-jobs-{}", std::process::id()));
+        let path = dir.join("jobs.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = PlatformConfig {
+            job_store_path: Some(path.clone()),
+            ..PlatformConfig::default()
+        };
+
+        let id = {
+            let api = Api::new(config.clone());
+            let key = api.generate_key(Role::Maintainer, "jobs").unwrap();
+            let create = with_key(
+                post(
+                    "/api/v1/jobs",
+                    serde_json::json!({ "kind": "analysis", "idempotency_key": "k1" }),
+                ),
+                &key,
+            );
+            let response = api.handle(&create, "ip", 1);
+            assert_eq!(response.status, 201);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            body["data"]["id"].as_str().unwrap().to_string()
+        };
+
+        let api = Api::new(config.clone());
+        let key = api.generate_key(Role::Maintainer, "jobs").unwrap();
+        let get = with_key(get_query("/api/v1/jobs", &format!("id={id}")), &key);
+        let got = api.handle(&get, "ip", 2);
+        assert_eq!(got.status, 200);
+        let body = String::from_utf8_lossy(&got.body);
+        assert!(body.contains("\"queued\""));
+        let cancel = with_key(
+            post("/api/v1/jobs/cancel", serde_json::json!({ "id": id })),
+            &key,
+        );
+        assert_eq!(api.handle(&cancel, "ip", 3).status, 200);
+
+        let api = Api::new(config);
+        let key = api.generate_key(Role::Maintainer, "jobs").unwrap();
+        let get = with_key(get_query("/api/v1/jobs", &format!("id={id}")), &key);
+        let got = api.handle(&get, "ip", 4);
+        assert_eq!(got.status, 200);
+        let body = String::from_utf8_lossy(&got.body);
+        assert!(body.contains("\"cancelled\""));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

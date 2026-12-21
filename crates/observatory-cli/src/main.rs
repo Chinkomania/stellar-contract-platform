@@ -1283,6 +1283,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 webhook_store_path: project
                     .webhook_store_path()
                     .map(std::path::Path::to_path_buf),
+                job_store_path: project.job_store_path().map(std::path::Path::to_path_buf),
                 trusted_proxies: project.trusted_proxies(),
                 security_headers: project.security_headers(),
             };

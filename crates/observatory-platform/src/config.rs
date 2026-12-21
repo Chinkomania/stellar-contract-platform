@@ -156,6 +156,10 @@ pub struct PlatformConfig {
     /// the in-memory store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Optional file path for persistent background job state. Absent keeps
+    /// the in-memory queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_store_path: Option<PathBuf>,
     /// Reverse proxies whose forwarding headers are trusted. Empty disables
     /// forwarded-header handling.
     #[serde(default)]
@@ -178,6 +182,7 @@ impl Default for PlatformConfig {
             key_limits: BTreeMap::new(),
             cors: CorsConfig::default(),
             webhook_store_path: None,
+            job_store_path: None,
             trusted_proxies: TrustedProxyConfig::default(),
             security_headers: SecurityHeadersConfig::default(),
         }

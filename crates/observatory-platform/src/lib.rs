@@ -33,7 +33,7 @@ pub use config::{
     SecurityHeadersConfig, TrustedProxyConfig, ALLOWED_SECURITY_HEADER_NAMES, API_PREFIX,
     API_ROUTES, DEFAULT_SECURITY_HEADERS, ERRORS_PATH, METRICS_PATH,
 };
-pub use jobs::{Job, JobQueue, JobState};
+pub use jobs::{Job, JobQueue, JobState, INTERRUPTED_ERROR, JOB_STORE_VERSION};
 pub use observatory_compat::CompatibilityPolicy;
 pub use policy::{load_policy, parse_policy};
 pub use project::{process_env_overrides, ConfigFormat, ProjectConfig, ResolvedConfig};
