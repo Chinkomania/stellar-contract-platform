@@ -681,10 +681,23 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     )?);
                 }
             }
+            let mut suppression_summary = None;
             if let Some(path) = baseline {
-                let suppressions = load_suppressions(path)?;
-                audit = audit
-                    .apply_suppressions(&suppressions, &observatory_audit::current_utc_date())?;
+                match load_baseline_input(path)? {
+                    BaselineInput::Suppressions(suppressions) => {
+                        let (filtered, summary) = audit.apply_suppressions_with_summary(
+                            &suppressions,
+                            &observatory_audit::current_utc_date(),
+                        )?;
+                        audit = filtered;
+                        suppression_summary = Some(summary);
+                    }
+                    BaselineInput::Report(baseline) => {
+                        let comparison =
+                            audit.compare_baseline(&baseline, Some(&report.artifact_sha256))?;
+                        audit = comparison.report;
+                    }
+                }
             }
             if format == OutputFormat::Sarif {
                 let document = observatory_audit::to_sarif(&audit);
@@ -714,6 +727,9 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             });
             if let Some(section) = section {
                 payload["section"] = section;
+            }
+            if let Some(summary) = suppression_summary {
+                payload["suppression_summary"] = serde_json::json!(summary);
             }
             emit(format, cli.compact, "inspect", &payload, || {
                 print_inspect(&payload)
@@ -1514,6 +1530,46 @@ fn read_json(path: &Path) -> Result<serde_json::Value> {
     })
 }
 
+enum BaselineInput {
+    Suppressions(observatory_audit::SuppressionFile),
+    Report(observatory_audit::AuditBaseline),
+}
+
+fn load_baseline_input(path: &Path) -> Result<BaselineInput> {
+    let format = observatory_platform::ConfigFormat::from_path(path)?;
+    if format == observatory_platform::ConfigFormat::Json {
+        let text = read_text(path)?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            ObservatoryError::invalid(format!(
+                "invalid baseline file `{}`: invalid JSON: {error}",
+                path.display()
+            ))
+        })?;
+        let is_suppression_file = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("suppressions"));
+        if is_suppression_file {
+            let parsed: observatory_audit::SuppressionFile = serde_json::from_value(value)
+                .map_err(|error| {
+                    ObservatoryError::invalid(format!(
+                        "invalid suppression file `{}`: {error}",
+                        path.display()
+                    ))
+                })?;
+            return Ok(BaselineInput::Suppressions(parsed));
+        }
+        return observatory_audit::AuditBaseline::parse_json(&text)
+            .map(BaselineInput::Report)
+            .map_err(|error| {
+                ObservatoryError::invalid(format!(
+                    "invalid baseline file `{}`: {error}",
+                    path.display()
+                ))
+            });
+    }
+    load_suppressions(path).map(BaselineInput::Suppressions)
+}
+
 fn load_suppressions(path: &Path) -> Result<observatory_audit::SuppressionFile> {
     let format = observatory_platform::ConfigFormat::from_path(path)?;
     let text = read_text(path)?;
@@ -1813,13 +1869,47 @@ fn print_inspect(payload: &serde_json::Value) {
     );
     if let Some(audit) = payload.get("audit").filter(|value| !value.is_null()) {
         let suppressed = audit["suppressed"].as_u64().unwrap_or(0);
-        if suppressed > 0 {
+        let baselined = audit["baselined_findings"].as_array().map_or(0, Vec::len);
+        if suppressed > 0 || baselined > 0 {
             println!(
-                "audit: {} ({suppressed} suppressed)",
+                "audit: {} ({suppressed} suppressed, {baselined} baselined)",
                 audit["status"].as_str().unwrap_or("PASS")
             );
         } else {
             println!("audit: {}", audit["status"].as_str().unwrap_or("PASS"));
+        }
+        if let Some(removed) = audit["removed_findings"].as_array() {
+            for entry in removed {
+                println!(
+                    "baseline removed: {} {}",
+                    entry["rule"].as_str().unwrap_or_default(),
+                    entry["path"].as_str().unwrap_or("<none>")
+                );
+            }
+        }
+    }
+    if let Some(summary) = payload
+        .get("suppression_summary")
+        .filter(|value| !value.is_null())
+    {
+        if let Some(entries) = summary["unmatched_entries"].as_array() {
+            for entry in entries {
+                println!(
+                    "suppression unmatched: {} {}",
+                    entry["rule"].as_str().unwrap_or_default(),
+                    entry["path"].as_str().unwrap_or("<none>")
+                );
+            }
+        }
+        if let Some(entries) = summary["expiring_soon"].as_array() {
+            for entry in entries {
+                println!(
+                    "suppression expiring: {} {} expires {}",
+                    entry["rule"].as_str().unwrap_or_default(),
+                    entry["path"].as_str().unwrap_or("<none>"),
+                    entry["expires"].as_str().unwrap_or_default()
+                );
+            }
         }
     }
     if let Some(section) = payload.get("section").filter(|value| !value.is_null()) {

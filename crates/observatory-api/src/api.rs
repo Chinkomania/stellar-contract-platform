@@ -657,6 +657,28 @@ impl Api {
             return self.route_webhook_item(request, principal, id);
         }
         match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/v1/me") => {
+                let principal = principal.ok_or_else(ApiError::unauthorized)?;
+                let label = {
+                    let keys = self.keys.read().expect("key store poisoned");
+                    keys.list()
+                        .into_iter()
+                        .find(|record| record.id == principal.key_id)
+                        .map(|record| record.label)
+                };
+                let granted_permissions = principal.granted_permissions();
+                Ok(response(
+                    200,
+                    "principal",
+                    &serde_json::json!({
+                        "key_id": principal.key_id,
+                        "label": label,
+                        "role": principal.role,
+                        "scopes": principal.scopes,
+                        "granted_permissions": granted_permissions,
+                    }),
+                ))
+            }
             ("GET", "/api/v1/health") => Ok(response(
                 200,
                 "health",
@@ -2487,6 +2509,110 @@ mod tests {
 
         let missing = with_key(delete("/api/v1/keys/does-not-exist"), &admin);
         assert_eq!(api.handle(&missing, "ip", 0).status, 404);
+    }
+
+    #[test]
+    fn me_endpoint_reports_role_scopes_and_effective_permissions() {
+        let api = Api::new(PlatformConfig::default());
+        let expected: [(Role, &[&str]); 4] = [
+            (Role::Viewer, &["read_health", "read_version"]),
+            (
+                Role::Developer,
+                &["read_health", "read_version", "run_analysis"],
+            ),
+            (
+                Role::Maintainer,
+                &[
+                    "read_health",
+                    "read_version",
+                    "run_analysis",
+                    "manage_webhooks",
+                ],
+            ),
+            (
+                Role::Admin,
+                &[
+                    "read_health",
+                    "read_version",
+                    "run_analysis",
+                    "manage_webhooks",
+                    "manage_keys",
+                ],
+            ),
+        ];
+        for (role, permissions) in expected {
+            let label = format!("{}-key", role.name());
+            let key = api.generate_key(role, &label).unwrap();
+            let record = api
+                .list_keys()
+                .into_iter()
+                .find(|record| record.label == label)
+                .unwrap();
+            let response = api.handle(&with_key(get("/api/v1/me"), &key), "ip", 0);
+            assert_eq!(response.status, 200);
+            let raw = String::from_utf8(response.body).unwrap();
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(body["kind"], "principal");
+            let data = &body["data"];
+            assert_eq!(data["key_id"], record.id);
+            assert_eq!(data["label"], label);
+            assert_eq!(data["role"], role.name());
+            assert!(data["scopes"].is_null());
+            let granted: Vec<&str> = data["granted_permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect();
+            assert_eq!(granted, permissions);
+            assert!(!raw.contains(&key), "response must not echo the key");
+            assert!(!raw.contains("sco_"), "response must not echo key material");
+            assert!(!raw.contains("\"hash\""));
+        }
+    }
+
+    #[test]
+    fn me_endpoint_reflects_scopes_and_rejects_unauthenticated_or_revoked_keys() {
+        let (api, admin) = api_with_admin();
+        let unauthenticated = api.handle(&get("/api/v1/me"), "ip", 0);
+        assert_eq!(unauthenticated.status, 401);
+        let error: Value = serde_json::from_slice(&unauthenticated.body).unwrap();
+        assert_eq!(error["code"], "unauthorized");
+
+        let create = with_key(
+            post(
+                "/api/v1/keys",
+                serde_json::json!({
+                    "role": "developer",
+                    "label": "scoped",
+                    "scopes": ["read_version", "run_analysis"]
+                }),
+            ),
+            &admin,
+        );
+        let created = api.handle(&create, "ip", 0);
+        assert_eq!(created.status, 201);
+        let body: Value = serde_json::from_slice(&created.body).unwrap();
+        let scoped_key = body["data"]["plaintext"].as_str().unwrap().to_string();
+        let scoped_id = body["data"]["id"].as_str().unwrap().to_string();
+        let response = api.handle(&with_key(get("/api/v1/me"), &scoped_key), "ip", 0);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            body["data"]["scopes"],
+            serde_json::json!(["read_version", "run_analysis"])
+        );
+        assert_eq!(
+            body["data"]["granted_permissions"],
+            serde_json::json!(["read_version", "run_analysis"])
+        );
+
+        let revoke = with_key(delete(&format!("/api/v1/keys/{scoped_id}")), &admin);
+        assert_eq!(api.handle(&revoke, "ip", 0).status, 200);
+        let revoked = api.handle(&with_key(get("/api/v1/me"), &scoped_key), "ip", 0);
+        assert_eq!(revoked.status, 401);
+        let error: Value = serde_json::from_slice(&revoked.body).unwrap();
+        assert_eq!(error["code"], "unauthorized");
     }
 
     #[test]

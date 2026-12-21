@@ -62,6 +62,12 @@ pub struct AuditReport {
     /// Findings hidden by a baseline suppression, counted separately.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suppressed: usize,
+    /// Findings that matched a comparison baseline and are therefore not new.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baselined_findings: Vec<Finding>,
+    /// Baseline entries that matched no current finding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_findings: Vec<BaselineEntry>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -133,18 +139,398 @@ impl SuppressionFile {
         }
         Ok(())
     }
+}
 
+impl Suppression {
     fn matches(&self, finding: &Finding, today: &str) -> bool {
-        self.suppressions.iter().any(|suppression| {
-            suppression.rule == finding.id
-                && suppression
-                    .path
-                    .as_ref()
-                    .is_none_or(|path| finding.path.as_ref() == Some(path))
-                && !suppression
-                    .expires
-                    .as_deref()
-                    .is_some_and(|expires| expires < today)
+        self.rule == finding.id
+            && self
+                .path
+                .as_ref()
+                .is_none_or(|path| finding.path.as_ref() == Some(path))
+            && !self
+                .expires
+                .as_deref()
+                .is_some_and(|expires| expires < today)
+    }
+}
+
+/// Days before an active suppression expires when it is reported as expiring soon.
+pub const SUPPRESSION_EXPIRY_WARNING_DAYS: u32 = 30;
+
+/// Stable identifier for a suppression entry, without its reason text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressionIdentifier {
+    /// The suppressed rule id.
+    pub rule: String,
+    /// The exact finding path, when the suppression is path-specific.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// How many findings one suppression entry matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressionMatchCount {
+    /// The suppressed rule id.
+    pub rule: String,
+    /// The exact finding path, when the suppression is path-specific.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Number of findings matched during this application.
+    pub matched_findings: usize,
+}
+
+/// An active suppression that expires within the warning window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpiringSuppression {
+    /// The suppressed rule id.
+    pub rule: String,
+    /// The exact finding path, when the suppression is path-specific.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Expiry date (`YYYY-MM-DD`), inclusive.
+    pub expires: String,
+    /// Days from `today` until the suppression stops applying.
+    pub days_remaining: u32,
+}
+
+/// Additive diagnostic summary for applying a suppression file.
+///
+/// The summary never includes suppression reasons, so diagnostics expose only
+/// rule and path identifiers and the expiry date.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressionSummary {
+    /// Total suppression entries in the file.
+    pub total_entries: usize,
+    /// Entries that matched at least one finding.
+    pub matched_entries: usize,
+    /// Findings hidden during this application.
+    pub suppressed_findings: usize,
+    /// Per-entry match counts, in file order.
+    pub entries: Vec<SuppressionMatchCount>,
+    /// Entries that matched no finding, in file order.
+    pub unmatched_entries: Vec<SuppressionIdentifier>,
+    /// Active entries expiring soon, in file order.
+    pub expiring_soon: Vec<ExpiringSuppression>,
+    /// Warning window used for [`SuppressionSummary::expiring_soon`], in days.
+    pub expiry_warning_days: u32,
+}
+
+impl SuppressionSummary {
+    /// Whether there is nothing to report: no unmatched and no near-expiry entries.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.unmatched_entries.is_empty() && self.expiring_soon.is_empty()
+    }
+}
+
+/// One finding identity in a comparison baseline.
+///
+/// Identity is the rule id, the finding path (location), and an optional
+/// artifact context. Message text and severity are deliberately excluded, so
+/// rewording a message never hides a finding while a new rule or changed path
+/// is always reported as new.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineEntry {
+    /// Stable rule id, for example `artifact.no-code`.
+    #[serde(alias = "id")]
+    pub rule: String,
+    /// Exact finding path, when the finding has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional artifact context (for example an artifact SHA-256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+}
+
+impl BaselineEntry {
+    fn validate(&self) -> Result<()> {
+        validate_rule_id(&self.rule)?;
+        if self
+            .path
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err(ObservatoryError::invalid(format!(
+                "baseline entry for rule `{}` has an empty path",
+                self.rule
+            )));
+        }
+        if self
+            .artifact
+            .as_deref()
+            .is_some_and(|artifact| artifact.trim().is_empty())
+        {
+            return Err(ObservatoryError::invalid(format!(
+                "baseline entry for rule `{}` has an empty artifact context",
+                self.rule
+            )));
+        }
+        Ok(())
+    }
+
+    fn matches(
+        &self,
+        finding: &Finding,
+        baseline_artifact: Option<&str>,
+        current_artifact: Option<&str>,
+    ) -> bool {
+        let expected_artifact = self.artifact.as_deref().or(baseline_artifact);
+        self.rule == finding.id
+            && self.path == finding.path
+            && expected_artifact.is_none_or(|expected| current_artifact == Some(expected))
+    }
+}
+
+/// A comparison baseline derived from previous audit reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditBaseline {
+    /// Optional artifact context applied to entries without their own context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    /// Known baselined finding identities.
+    #[serde(default)]
+    pub findings: Vec<BaselineEntry>,
+}
+
+/// Result of comparing a current audit report against a baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineComparison {
+    /// Report containing only new findings; baselined and removed entries are
+    /// attached as additive fields.
+    pub report: AuditReport,
+    /// Findings that were not present in the baseline.
+    pub new_findings: Vec<Finding>,
+    /// Current findings that matched the baseline.
+    pub baselined_findings: Vec<Finding>,
+    /// Baseline entries that matched no current finding.
+    pub removed_findings: Vec<BaselineEntry>,
+}
+
+impl BaselineComparison {
+    /// Number of new findings.
+    #[must_use]
+    pub fn new_count(&self) -> usize {
+        self.new_findings.len()
+    }
+
+    /// Number of current findings that matched the baseline.
+    #[must_use]
+    pub fn baselined_count(&self) -> usize {
+        self.baselined_findings.len()
+    }
+
+    /// Number of baseline entries no longer present.
+    #[must_use]
+    pub fn removed_count(&self) -> usize {
+        self.removed_findings.len()
+    }
+}
+
+impl AuditBaseline {
+    /// Build a baseline from an audit report, without artifact context.
+    #[must_use]
+    pub fn from_report(report: &AuditReport) -> Self {
+        Self::from_report_with_artifact(report, None)
+    }
+
+    /// Build a baseline from an audit report with optional artifact context.
+    #[must_use]
+    pub fn from_report_with_artifact(report: &AuditReport, artifact: Option<&str>) -> Self {
+        AuditBaseline {
+            artifact: artifact.map(str::to_string),
+            findings: report
+                .findings
+                .iter()
+                .map(|finding| BaselineEntry {
+                    rule: finding.id.clone(),
+                    path: finding.path.clone(),
+                    artifact: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Validate every rule id and field.
+    pub fn validate(&self) -> Result<()> {
+        if self
+            .artifact
+            .as_deref()
+            .is_some_and(|artifact| artifact.trim().is_empty())
+        {
+            return Err(ObservatoryError::invalid(
+                "baseline artifact context must not be empty",
+            ));
+        }
+        for entry in &self.findings {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Parse a JSON baseline derived from an existing audit report.
+    ///
+    /// Accepts an `inspect` or `security` report envelope, a bare audit report,
+    /// a CLI `data.audit` payload, or an `audit.baseline` document. Other report
+    /// kinds and malformed documents are rejected with a descriptive error.
+    pub fn parse_json(text: &str) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
+            ObservatoryError::invalid(format!("invalid baseline JSON: {error}"))
+        })?;
+        Self::from_value(&value)
+    }
+
+    /// Parse a baseline from an already-decoded JSON value.
+    pub fn from_value(value: &serde_json::Value) -> Result<Self> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| ObservatoryError::invalid("baseline must be a JSON object"))?;
+        let mut artifact = object
+            .get("artifact")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let audit_value = match object.get("kind").and_then(serde_json::Value::as_str) {
+            Some("inspect") => {
+                let data = object
+                    .get("data")
+                    .and_then(serde_json::Value::as_object)
+                    .ok_or_else(|| {
+                        ObservatoryError::invalid("inspect baseline is missing `data`")
+                    })?;
+                if let Some(wasm_artifact) = data
+                    .get("wasm")
+                    .and_then(|wasm| wasm.get("artifact_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    artifact = Some(wasm_artifact.to_string());
+                }
+                match data.get("audit") {
+                    Some(audit) if audit.is_object() => audit,
+                    _ => {
+                        return Err(ObservatoryError::invalid(
+                            "inspect baseline has no `audit` findings; use an `inspect --security` report",
+                        ))
+                    }
+                }
+            }
+            Some("security") => match object.get("data") {
+                Some(data) if data.is_object() => data,
+                _ => {
+                    return Err(ObservatoryError::invalid(
+                        "security baseline is missing `data`",
+                    ))
+                }
+            },
+            Some("audit.baseline") => value,
+            Some(other) => {
+                return Err(ObservatoryError::invalid(format!(
+                    "baseline report kind `{other}` is not an audit report; expected `inspect`, `security`, or `audit.baseline`"
+                )))
+            }
+            None => match object.get("audit") {
+                Some(audit) if audit.is_object() => audit,
+                _ => value,
+            },
+        };
+        let findings = audit_value
+            .get("findings")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                ObservatoryError::invalid(
+                    "baseline has no `findings` array; expected an audit report or baseline JSON",
+                )
+            })?;
+        let mut entries = Vec::with_capacity(findings.len());
+        for (index, item) in findings.iter().enumerate() {
+            let entry = item.as_object().ok_or_else(|| {
+                ObservatoryError::invalid(format!("baseline finding #{index} must be an object"))
+            })?;
+            let rule = entry
+                .get("rule")
+                .or_else(|| entry.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    ObservatoryError::invalid(format!(
+                        "baseline finding #{index} is missing its rule id (`rule` or `id`)"
+                    ))
+                })?;
+            let path = match entry.get("path") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(path)) => Some(path.clone()),
+                Some(_) => {
+                    return Err(ObservatoryError::invalid(format!(
+                        "baseline finding #{index} `path` must be a string or null"
+                    )))
+                }
+            };
+            let entry_artifact = match entry.get("artifact") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(artifact)) => Some(artifact.clone()),
+                Some(_) => {
+                    return Err(ObservatoryError::invalid(format!(
+                        "baseline finding #{index} `artifact` must be a string or null"
+                    )))
+                }
+            };
+            entries.push(BaselineEntry {
+                rule: rule.to_string(),
+                path,
+                artifact: entry_artifact,
+            });
+        }
+        let baseline = AuditBaseline {
+            artifact,
+            findings: entries,
+        };
+        baseline.validate()?;
+        Ok(baseline)
+    }
+
+    /// Compare a current report against this baseline.
+    ///
+    /// `artifact` is the current artifact context, when known. A baseline entry
+    /// with artifact context only matches when the current context is identical;
+    /// entries without context match on rule and path alone.
+    pub fn compare(
+        &self,
+        report: &AuditReport,
+        artifact: Option<&str>,
+    ) -> Result<BaselineComparison> {
+        self.validate()?;
+        let mut matched_baseline = vec![false; self.findings.len()];
+        let mut new_findings = Vec::new();
+        let mut baselined_findings = Vec::new();
+        for finding in &report.findings {
+            let mut baselined = false;
+            for (index, entry) in self.findings.iter().enumerate() {
+                if entry.matches(finding, self.artifact.as_deref(), artifact) {
+                    matched_baseline[index] = true;
+                    baselined = true;
+                }
+            }
+            if baselined {
+                baselined_findings.push(finding.clone());
+            } else {
+                new_findings.push(finding.clone());
+            }
+        }
+        let removed_findings: Vec<BaselineEntry> = self
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !matched_baseline[*index])
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let mut next = AuditReport::from_findings(new_findings.clone());
+        next.suppressed = report.suppressed;
+        next.baselined_findings = baselined_findings.clone();
+        next.removed_findings = removed_findings.clone();
+        Ok(BaselineComparison {
+            report: next,
+            new_findings,
+            baselined_findings,
+            removed_findings,
         })
     }
 }
@@ -202,6 +588,26 @@ fn validate_date(value: &str) -> Result<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+fn days_from_iso_date(value: &str) -> Result<i64> {
+    validate_date(value)?;
+    let year: i64 = value[0..4].parse().map_err(|_| {
+        ObservatoryError::invalid(format!("invalid date `{value}`; expected YYYY-MM-DD"))
+    })?;
+    let month: i64 = value[5..7].parse().map_err(|_| {
+        ObservatoryError::invalid(format!("invalid date `{value}`; expected YYYY-MM-DD"))
+    })?;
+    let day: i64 = value[8..10].parse().map_err(|_| {
+        ObservatoryError::invalid(format!("invalid date `{value}`; expected YYYY-MM-DD"))
+    })?;
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Ok(era * 146_097 + day_of_era - 719_468)
 }
 
 /// Every rule id this crate can emit.
@@ -606,6 +1012,8 @@ impl AuditReport {
             status,
             findings,
             suppressed: 0,
+            baselined_findings: Vec::new(),
+            removed_findings: Vec::new(),
         }
     }
 
@@ -616,6 +1024,10 @@ impl AuditReport {
         findings.extend(other.findings);
         let mut report = AuditReport::from_findings(findings);
         report.suppressed = self.suppressed + other.suppressed;
+        report.baselined_findings = self.baselined_findings;
+        report.baselined_findings.extend(other.baselined_findings);
+        report.removed_findings = self.removed_findings;
+        report.removed_findings.extend(other.removed_findings);
         report
     }
 
@@ -639,19 +1051,109 @@ impl AuditReport {
         baseline: &SuppressionFile,
         today: &str,
     ) -> Result<AuditReport> {
+        let (report, _) = self.apply_suppressions_with_summary(baseline, today)?;
+        Ok(report)
+    }
+
+    /// Apply suppressions and return an additive diagnostic summary.
+    ///
+    /// The report itself is unchanged (suppressed findings are hidden and
+    /// counted in [`AuditReport::suppressed`]); the summary reports per-entry
+    /// match counts, unmatched entries, and active entries expiring within
+    /// [`SUPPRESSION_EXPIRY_WARNING_DAYS`]. It never includes suppression
+    /// reasons.
+    pub fn apply_suppressions_with_summary(
+        self,
+        baseline: &SuppressionFile,
+        today: &str,
+    ) -> Result<(AuditReport, SuppressionSummary)> {
         baseline.validate(today)?;
+        let today_days = days_from_iso_date(today)?;
+        let mut match_counts = vec![0usize; baseline.suppressions.len()];
         let mut findings = Vec::with_capacity(self.findings.len());
         let mut suppressed = self.suppressed;
+        let mut suppressed_findings = 0usize;
         for finding in self.findings {
-            if baseline.matches(&finding, today) {
+            let mut matched = false;
+            for (index, suppression) in baseline.suppressions.iter().enumerate() {
+                if suppression.matches(&finding, today) {
+                    match_counts[index] += 1;
+                    matched = true;
+                }
+            }
+            if matched {
                 suppressed += 1;
+                suppressed_findings += 1;
             } else {
                 findings.push(finding);
             }
         }
         let mut report = AuditReport::from_findings(findings);
         report.suppressed = suppressed;
-        Ok(report)
+        report.baselined_findings = self.baselined_findings;
+        report.removed_findings = self.removed_findings;
+
+        let entries: Vec<SuppressionMatchCount> = baseline
+            .suppressions
+            .iter()
+            .enumerate()
+            .map(|(index, suppression)| SuppressionMatchCount {
+                rule: suppression.rule.clone(),
+                path: suppression.path.clone(),
+                matched_findings: match_counts[index],
+            })
+            .collect();
+        let unmatched_entries: Vec<SuppressionIdentifier> = baseline
+            .suppressions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| match_counts[*index] == 0)
+            .map(|(_, suppression)| SuppressionIdentifier {
+                rule: suppression.rule.clone(),
+                path: suppression.path.clone(),
+            })
+            .collect();
+        let expiring_soon: Vec<ExpiringSuppression> = baseline
+            .suppressions
+            .iter()
+            .filter_map(|suppression| {
+                let expires = suppression.expires.as_deref()?;
+                let expires_days = days_from_iso_date(expires).ok()?;
+                let remaining = expires_days - today_days;
+                if !(0..=i64::from(SUPPRESSION_EXPIRY_WARNING_DAYS)).contains(&remaining) {
+                    return None;
+                }
+                Some(ExpiringSuppression {
+                    rule: suppression.rule.clone(),
+                    path: suppression.path.clone(),
+                    expires: expires.to_string(),
+                    days_remaining: remaining as u32,
+                })
+            })
+            .collect();
+        let summary = SuppressionSummary {
+            total_entries: baseline.suppressions.len(),
+            matched_entries: match_counts.iter().filter(|count| **count > 0).count(),
+            suppressed_findings,
+            entries,
+            unmatched_entries,
+            expiring_soon,
+            expiry_warning_days: SUPPRESSION_EXPIRY_WARNING_DAYS,
+        };
+        Ok((report, summary))
+    }
+
+    /// Apply a comparison baseline, keeping only new findings in `findings`.
+    ///
+    /// Current findings present in the baseline are exposed in the additive
+    /// [`AuditReport::baselined_findings`] field; baseline entries with no
+    /// current match are exposed in [`AuditReport::removed_findings`].
+    pub fn compare_baseline(
+        self,
+        baseline: &AuditBaseline,
+        artifact: Option<&str>,
+    ) -> Result<BaselineComparison> {
+        baseline.compare(&self, artifact)
     }
 }
 
@@ -1612,6 +2114,294 @@ mod tests {
         let merged = a.merge(report);
         assert_eq!(merged.suppressed, 1);
         assert_eq!(merged.findings.len(), 1);
+    }
+
+    #[test]
+    fn suppression_summary_reports_matches_unmatched_and_expiring() {
+        let report = AuditReport::from_findings(vec![
+            finding("spec.error", Some("a"), FindingSeverity::Error),
+            finding("spec.error", Some("b"), FindingSeverity::Error),
+            finding("function.empty-name", Some("p"), FindingSeverity::Error),
+            finding("spec.warning", Some("q"), FindingSeverity::Warn),
+        ]);
+        let baseline = SuppressionFile {
+            suppressions: vec![
+                suppression("spec.error", None, "broad waiver", None),
+                suppression("artifact.no-code", Some("x"), "unused", None),
+                suppression(
+                    "function.empty-name",
+                    Some("p"),
+                    "near expiry",
+                    Some("2026-01-31"),
+                ),
+                suppression(
+                    "spec.warning",
+                    Some("q"),
+                    "beyond window",
+                    Some("2026-02-01"),
+                ),
+                suppression("spec.info", None, "expired", Some("2025-12-31")),
+            ],
+        };
+        let (filtered, summary) = report
+            .apply_suppressions_with_summary(&baseline, "2026-01-01")
+            .unwrap();
+        assert!(filtered.findings.is_empty());
+        assert_eq!(filtered.suppressed, 4);
+        assert_eq!(summary.total_entries, 5);
+        assert_eq!(summary.matched_entries, 3);
+        assert_eq!(summary.suppressed_findings, 4);
+        assert_eq!(summary.expiry_warning_days, SUPPRESSION_EXPIRY_WARNING_DAYS);
+        assert_eq!(summary.entries[0].matched_findings, 2);
+        assert_eq!(summary.entries[1].matched_findings, 0);
+        assert_eq!(summary.entries[2].matched_findings, 1);
+        assert_eq!(
+            summary.unmatched_entries,
+            vec![
+                SuppressionIdentifier {
+                    rule: "artifact.no-code".to_string(),
+                    path: Some("x".to_string()),
+                },
+                SuppressionIdentifier {
+                    rule: "spec.info".to_string(),
+                    path: None,
+                },
+            ]
+        );
+        assert_eq!(
+            summary.expiring_soon,
+            vec![ExpiringSuppression {
+                rule: "function.empty-name".to_string(),
+                path: Some("p".to_string()),
+                expires: "2026-01-31".to_string(),
+                days_remaining: 30,
+            }]
+        );
+        assert!(!summary.is_clean());
+    }
+
+    #[test]
+    fn suppression_expiry_window_boundaries_are_inclusive() {
+        let report = AuditReport::from_findings(vec![
+            finding("spec.error", None, FindingSeverity::Error),
+            finding("spec.warning", None, FindingSeverity::Warn),
+            finding("spec.info", None, FindingSeverity::Warn),
+        ]);
+        let baseline = SuppressionFile {
+            suppressions: vec![
+                suppression("spec.error", None, "today", Some("2026-01-01")),
+                suppression("spec.warning", None, "edge", Some("2026-01-31")),
+                suppression("spec.info", None, "past edge", Some("2026-02-01")),
+            ],
+        };
+        let (_, summary) = report
+            .apply_suppressions_with_summary(&baseline, "2026-01-01")
+            .unwrap();
+        assert_eq!(
+            summary
+                .expiring_soon
+                .iter()
+                .map(|entry| (entry.rule.as_str(), entry.days_remaining))
+                .collect::<Vec<_>>(),
+            vec![("spec.error", 0), ("spec.warning", 30)]
+        );
+    }
+
+    #[test]
+    fn suppression_summary_is_clean_for_empty_and_fully_matched_files() {
+        let report = AuditReport::from_findings(vec![finding(
+            "artifact.no-code",
+            None,
+            FindingSeverity::Warn,
+        )]);
+        let empty = SuppressionFile::default();
+        let (same, empty_summary) = report
+            .clone()
+            .apply_suppressions_with_summary(&empty, "2026-01-01")
+            .unwrap();
+        assert_eq!(same.findings.len(), 1);
+        assert_eq!(empty_summary.total_entries, 0);
+        assert_eq!(empty_summary.suppressed_findings, 0);
+        assert!(empty_summary.is_clean());
+
+        let matched = SuppressionFile {
+            suppressions: vec![suppression("artifact.no-code", None, "accepted", None)],
+        };
+        let (_, matched_summary) = report
+            .apply_suppressions_with_summary(&matched, "2026-01-01")
+            .unwrap();
+        assert_eq!(matched_summary.matched_entries, 1);
+        assert_eq!(matched_summary.entries[0].matched_findings, 1);
+        assert!(matched_summary.unmatched_entries.is_empty());
+        assert!(matched_summary.expiring_soon.is_empty());
+        assert!(matched_summary.is_clean());
+    }
+
+    #[test]
+    fn baseline_comparison_of_identical_report_has_no_new_findings() {
+        let report = AuditReport::from_findings(vec![
+            finding("spec.error", Some("function::a"), FindingSeverity::Error),
+            finding("artifact.no-code", None, FindingSeverity::Warn),
+        ]);
+        let baseline = AuditBaseline::from_report(&report);
+        let comparison = baseline.compare(&report, None).unwrap();
+        assert_eq!(comparison.new_count(), 0);
+        assert_eq!(comparison.baselined_count(), 2);
+        assert_eq!(comparison.removed_count(), 0);
+        assert!(comparison.report.findings.is_empty());
+        assert_eq!(comparison.report.status, AuditStatus::Pass);
+        assert_eq!(comparison.report.baselined_findings.len(), 2);
+    }
+
+    #[test]
+    fn baseline_comparison_reports_only_new_and_keeps_baselined_visible() {
+        let baseline_report = AuditReport::from_findings(vec![
+            finding("spec.error", Some("function::a"), FindingSeverity::Error),
+            finding("artifact.no-code", None, FindingSeverity::Warn),
+        ]);
+        let baseline = AuditBaseline::from_report(&baseline_report);
+        let current = baseline_report.merge(AuditReport::from_findings(vec![finding(
+            "interface.empty",
+            None,
+            FindingSeverity::Warn,
+        )]));
+        let comparison = baseline.compare(&current, None).unwrap();
+        assert_eq!(comparison.new_count(), 1);
+        assert_eq!(comparison.report.findings.len(), 1);
+        assert_eq!(comparison.report.findings[0].id, "interface.empty");
+        assert_eq!(comparison.baselined_count(), 2);
+        assert_eq!(comparison.report.baselined_findings.len(), 2);
+        assert!(comparison.removed_findings.is_empty());
+    }
+
+    #[test]
+    fn baseline_entry_never_hides_new_rules_or_changed_locations() {
+        let baseline = AuditBaseline::from_report(&AuditReport::from_findings(vec![finding(
+            "function.empty-name",
+            Some("function::a"),
+            FindingSeverity::Error,
+        )]));
+        let current = AuditReport::from_findings(vec![
+            finding(
+                "function.empty-name",
+                Some("function::b"),
+                FindingSeverity::Error,
+            ),
+            finding("artifact.no-code", None, FindingSeverity::Warn),
+        ]);
+        let comparison = baseline.compare(&current, None).unwrap();
+        assert_eq!(
+            comparison
+                .new_findings
+                .iter()
+                .map(|finding| (finding.id.as_str(), finding.path.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("artifact.no-code", None),
+                ("function.empty-name", Some("function::b")),
+            ]
+        );
+        assert_eq!(comparison.removed_count(), 1);
+        assert_eq!(
+            comparison.removed_findings[0].path.as_deref(),
+            Some("function::a")
+        );
+    }
+
+    #[test]
+    fn baseline_comparison_reports_removed_findings() {
+        let baseline = AuditBaseline::from_report(&AuditReport::from_findings(vec![
+            finding("spec.error", None, FindingSeverity::Error),
+            finding("artifact.no-code", None, FindingSeverity::Warn),
+        ]));
+        let current =
+            AuditReport::from_findings(vec![finding("spec.error", None, FindingSeverity::Error)]);
+        let comparison = baseline.compare(&current, None).unwrap();
+        assert_eq!(comparison.new_count(), 0);
+        assert_eq!(comparison.baselined_count(), 1);
+        assert_eq!(comparison.removed_count(), 1);
+        assert_eq!(comparison.removed_findings[0].rule, "artifact.no-code");
+        assert_eq!(comparison.report.removed_findings.len(), 1);
+    }
+
+    #[test]
+    fn baseline_parses_report_envelopes_and_respects_artifact_context() {
+        let value = serde_json::json!({
+            "schema_version": "1.0",
+            "kind": "inspect",
+            "data": {
+                "wasm": { "artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                "audit": {
+                    "status": "WARN",
+                    "findings": [{
+                        "id": "artifact.no-code",
+                        "severity": "WARN",
+                        "message": "no code",
+                        "path": null,
+                        "experimental": false
+                    }]
+                }
+            }
+        });
+        let baseline = AuditBaseline::from_value(&value).unwrap();
+        assert_eq!(
+            baseline.artifact.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        let report = AuditReport::from_findings(vec![finding(
+            "artifact.no-code",
+            None,
+            FindingSeverity::Warn,
+        )]);
+        let same = baseline
+            .compare(
+                &report,
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
+            .unwrap();
+        assert_eq!(same.new_count(), 0);
+        let changed = baseline
+            .compare(
+                &report,
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            )
+            .unwrap();
+        assert_eq!(changed.new_count(), 1);
+
+        let bare = AuditBaseline::parse_json(
+            r#"{"status":"WARN","findings":[{"rule":"artifact.no-code"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.findings.len(), 1);
+        assert_eq!(bare.findings[0].rule, "artifact.no-code");
+    }
+
+    #[test]
+    fn invalid_or_wrong_kind_baselines_are_rejected() {
+        let cases = [
+            ("{", "invalid baseline JSON"),
+            (
+                r#"{"kind":"events","data":{"events":[]}}"#,
+                "not an audit report",
+            ),
+            (
+                r#"{"kind":"inspect","data":{"wasm":{},"audit":null}}"#,
+                "has no `audit` findings",
+            ),
+            (r#"{"foo":1}"#, "no `findings` array"),
+            (
+                r#"{"findings":[{"rule":"artifact.nope"}]}"#,
+                "unknown audit rule id",
+            ),
+            (
+                r#"{"findings":[{"rule":"artifact.no-code","path":7}]}"#,
+                "`path` must be a string or null",
+            ),
+        ];
+        for (input, needle) in cases {
+            let error = AuditBaseline::parse_json(input).unwrap_err().to_string();
+            assert!(error.contains(needle), "{input}: {error}");
+        }
     }
 
     #[test]

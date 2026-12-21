@@ -50,15 +50,31 @@ A tampered body, a changed timestamp, or the wrong secret fails verification.
 
 ## Retries
 
-- `2xx` means delivered.
+Retries are synchronous and bounded; no async runtime is required.
+
+- `2xx` means delivered and stops immediately.
 - `408`, `429`, and `5xx` are transient and retried.
-- A transport error is retried.
+- A transport error (including timeouts) is retried.
 - Any other `4xx` is a permanent failure and is not retried.
 - Backoff starts at the configured `initial_backoff`, doubles per attempt, and is
   capped by `max_backoff`. `max_attempts` is bounded to `1..=10`.
 
-Each attempt records its timestamp, HTTP status or transport error, and the next
-retry time. The final `DeliveryOutcome` reports `delivered` or `failed`.
+### `Retry-After`
+
+A retryable response may include `Retry-After` as delta-seconds. The built-in
+transport parses only a plain non-negative integer (HTTP-date forms and other
+values are ignored) up to `MAX_RETRY_AFTER_SECS` (3600 seconds). The delivery
+engine honors the hint only when it is at most the configured `max_backoff`;
+otherwise it falls back to the exponential schedule. Oversized or malformed
+values can therefore never extend a retry beyond the configured bound.
+
+Each attempt records its signature timestamp, HTTP status or transport error,
+the following retry time, the scheduled backoff, and any honored `Retry-After`
+value. Every attempt is signed independently for its own timestamp and the same
+payload; the delivery id and event stay identical across retries. Secrets and
+payload bodies are never recorded in the outcome or logs. The final
+`DeliveryOutcome` reports `delivered` or `failed` and lists every attempt;
+exhausting the budget returns a failure outcome with the complete attempt list.
 
 ## Transport
 

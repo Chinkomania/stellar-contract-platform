@@ -23,19 +23,42 @@
         },
         "findings": {
           "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["id", "severity", "message", "path", "experimental"],
-            "properties": {
-              "id": { "type": "string" },
-              "severity": { "enum": ["WARN", "ERROR"] },
-              "message": { "type": "string" },
-              "path": { "type": ["string", "null"] },
-              "experimental": { "type": "boolean" }
-            }
-          }
+          "items": { "$ref": "#/$defs/finding" }
+        },
+        "baselined_findings": {
+          "type": "array",
+          "description": "Current findings matched by a comparison baseline. Omitted when empty.",
+          "items": { "$ref": "#/$defs/finding" }
+        },
+        "removed_findings": {
+          "type": "array",
+          "description": "Baseline entries that matched no current finding. Omitted when empty.",
+          "items": { "$ref": "#/$defs/baseline_entry" }
         }
+      }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "severity", "message", "path", "experimental"],
+      "properties": {
+        "id": { "type": "string" },
+        "severity": { "enum": ["WARN", "ERROR"] },
+        "message": { "type": "string" },
+        "path": { "type": ["string", "null"] },
+        "experimental": { "type": "boolean" }
+      }
+    },
+    "baseline_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule"],
+      "properties": {
+        "rule": { "type": "string" },
+        "path": { "type": ["string", "null"] },
+        "artifact": { "type": ["string", "null"] }
       }
     }
   }

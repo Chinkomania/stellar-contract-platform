@@ -10,6 +10,7 @@ use observatory_testutil::spec::{
 };
 use observatory_testutil::{minimal_module, module_with_spec};
 use predicates::prelude::*;
+use serde_json::Value;
 use stellar_xdr::{ScSpecEntry, ScSpecTypeDef};
 
 fn binary() -> Command {
@@ -109,7 +110,7 @@ fn diff_rejects_stdin_on_both_sides() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("stdin"));
-    }
+}
 
 #[test]
 fn json_reports_include_producer_metadata_without_changing_data() {
@@ -224,6 +225,242 @@ fn inspect_security_rejects_an_invalid_baseline() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("unknown audit rule id"));
+}
+
+#[test]
+fn inspect_security_baseline_comparison_reports_only_new_findings() {
+    let mut entries = contract_entries();
+    entries.push(spec_function("", &[], None));
+    let file = write_temp(&module_with_spec(&entries), ".wasm");
+
+    let baseline_output = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--json",
+        ])
+        .output()
+        .expect("run inspect");
+    assert!(baseline_output.status.success());
+    let baseline: Value = serde_json::from_slice(&baseline_output.stdout).unwrap();
+    let baseline_findings = baseline["data"]["audit"]["findings"].as_array().unwrap();
+    assert_eq!(baseline_findings.len(), 2);
+    let baseline_file = write_temp(baseline_output.stdout.as_slice(), ".json");
+
+    let identical = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            baseline_file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run identical baseline");
+    assert!(identical.status.success());
+    let identical: Value = serde_json::from_slice(&identical.stdout).unwrap();
+    assert_eq!(
+        identical["data"]["audit"]["findings"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        identical["data"]["audit"]["baselined_findings"],
+        serde_json::json!(baseline_findings.clone())
+    );
+    assert_eq!(identical["data"]["audit"]["status"], "PASS");
+    assert!(identical["data"]["audit"].get("removed_findings").is_none());
+
+    let mut modified = baseline.clone();
+    modified["data"]["audit"]["findings"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|finding| finding["id"] != "artifact.no-code");
+    let modified_text = serde_json::to_vec(&modified).unwrap();
+    let modified_file = write_temp(&modified_text, ".json");
+    let added = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            modified_file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run modified baseline");
+    assert!(added.status.success());
+    let added: Value = serde_json::from_slice(&added.stdout).unwrap();
+    let new_findings = added["data"]["audit"]["findings"].as_array().unwrap();
+    assert_eq!(new_findings.len(), 1);
+    assert_eq!(new_findings[0]["id"], "artifact.no-code");
+    let baselined = added["data"]["audit"]["baselined_findings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(baselined.len(), 1);
+    assert_eq!(baselined[0]["id"], "function.empty-name");
+
+    let mut with_stale = baseline.clone();
+    with_stale["data"]["audit"]["findings"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "spec.error",
+            "severity": "ERROR",
+            "message": "stale",
+            "path": "function::gone",
+            "experimental": false
+        }));
+    let stale_text = serde_json::to_vec(&with_stale).unwrap();
+    let stale_file = write_temp(&stale_text, ".json");
+    let stale = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            stale_file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run stale baseline");
+    assert!(stale.status.success());
+    let stale: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    let removed = stale["data"]["audit"]["removed_findings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["rule"], "spec.error");
+    assert_eq!(removed[0]["path"], "function::gone");
+}
+
+#[test]
+fn inspect_security_rejects_a_wrong_kind_baseline_report() {
+    let wasm = module_with_spec(&contract_entries());
+    let file = write_temp(&wasm, ".wasm");
+    let baseline = write_temp(
+        br#"{"schema_version":"1.0","kind":"events","data":{"events":[]}}"#,
+        ".json",
+    );
+    binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            baseline.path().to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("not an audit report"));
+}
+
+#[test]
+fn inspect_security_reports_suppression_diagnostics_without_reasons() {
+    let wasm = module_with_spec(&contract_entries());
+    let file = write_temp(&wasm, ".wasm");
+    let today = observatory_audit::current_utc_date();
+    let secret_reason = "SENSITIVE_REASON_DO_NOT_PRINT";
+    let baseline_text = format!(
+        "suppressions:
+  - rule: artifact.no-code
+    reason: generated artifact
+    expires: {today}
+  - rule: spec.error
+    path: function::missing
+    reason: {secret_reason}
+"
+    );
+    let baseline = write_temp(baseline_text.as_bytes(), ".yml");
+
+    let output = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            baseline.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run inspect");
+    assert!(output.status.success());
+    let raw = String::from_utf8(output.stdout).unwrap();
+    assert!(!raw.contains(secret_reason));
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    let summary = &body["data"]["suppression_summary"];
+    assert_eq!(summary["total_entries"], 2);
+    assert_eq!(summary["matched_entries"], 1);
+    assert_eq!(summary["expiry_warning_days"], 30);
+    assert_eq!(
+        summary["unmatched_entries"],
+        serde_json::json!([{ "rule": "spec.error", "path": "function::missing" }])
+    );
+    let expiring = summary["expiring_soon"].as_array().unwrap();
+    assert_eq!(expiring.len(), 1);
+    assert_eq!(expiring[0]["rule"], "artifact.no-code");
+    assert_eq!(expiring[0]["expires"], today);
+    assert_eq!(expiring[0]["days_remaining"], 0);
+
+    let human = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            baseline.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run inspect human");
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout.contains("suppression unmatched: spec.error function::missing"));
+    assert!(stdout.contains(&format!(
+        "suppression expiring: artifact.no-code <none> expires {today}"
+    )));
+    assert!(!stdout.contains(secret_reason));
+}
+
+#[test]
+fn inspect_security_clean_suppression_emits_no_diagnostics() {
+    let wasm = module_with_spec(&contract_entries());
+    let file = write_temp(&wasm, ".wasm");
+    let baseline = write_temp(
+        b"suppressions:\n  - rule: artifact.no-code\n    reason: generated artifact\n",
+        ".yml",
+    );
+    let output = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            baseline.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run inspect");
+    assert!(output.status.success());
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summary = &body["data"]["suppression_summary"];
+    assert_eq!(summary["unmatched_entries"], serde_json::json!([]));
+    assert_eq!(summary["expiring_soon"], serde_json::json!([]));
+
+    let human = binary()
+        .args([
+            "inspect",
+            file.path().to_str().unwrap(),
+            "--security",
+            "--baseline",
+            baseline.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run inspect human");
+    assert!(human.status.success());
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(!stdout.contains("suppression unmatched"));
+    assert!(!stdout.contains("suppression expiring"));
 }
 
 #[test]

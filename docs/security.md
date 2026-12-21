@@ -123,6 +123,55 @@ suppressions:
   are errors (exit code `2`), never ignored.
 - The file is validated even when no finding matches.
 
+When a suppression file is applied, the audit also produces an additive
+`suppression_summary` diagnostic (returned alongside the report by
+`apply_suppressions_with_summary` and included in the `inspect --security`
+JSON payload when a suppression baseline is used). It records per-entry match
+counts and reports:
+
+- every unmatched entry once, with its rule id and optional path;
+- every active entry expiring within `SUPPRESSION_EXPIRY_WARNING_DAYS` (30 days,
+  inclusive) with its expiry date and remaining days;
+- no diagnostics for fully matched, non-expiring entries, and none for an empty
+  suppression file.
+
+Diagnostics never include suppression reasons, so only rule and path
+identifiers plus expiry dates appear. Expired entries remain inactive rather
+than parse errors.
+
+### Baseline comparison
+
+`inspect --security --baseline <FILE>` also accepts a JSON baseline derived from
+an existing audit report: an `inspect --security` report envelope, a `security`
+report envelope, a bare `AuditReport`, or an `audit.baseline` document. When the
+input JSON is a `Suppressions` file (`{"suppressions": [...]}`), the suppression
+behavior above applies unchanged.
+
+Finding identity in a comparison baseline is `(rule, path, artifact)`; message
+text and severity are not part of the identity. `artifact` is optional and is
+resolved from the envelope's `wasm.artifact_sha256` or an explicit entry field.
+A baseline entry with artifact context matches only the identical artifact
+context; an entry without it matches on rule and path.
+
+- Findings not present in the baseline are reported as new in `findings`; the
+  report status is recomputed from new findings only.
+- Current findings present in the baseline remain visible in the additive
+  `baselined_findings` field rather than being hidden.
+- Baseline entries that match no current finding are listed in the additive
+  `removed_findings` field, so stale entries are visible.
+- A new rule id or a changed path never matches an existing entry.
+- Identical input against its own report yields zero new findings.
+- Malformed JSON, a report of another kind (for example `events`), a missing
+  `findings` array, an unknown rule id, or an empty path fails validation with a
+  clear error (exit code `2`).
+
+Baselines are deterministic and additive; existing consumers that ignore unknown
+fields keep working, and `baselined_findings`/`removed_findings` are omitted when
+empty. Because severity and messages are excluded from identity, a baseline can
+become stale when rules are renamed or removed; `removed_findings` surfaces
+entries that no longer match so the baseline can be refreshed from a current
+report. Regenerate the baseline after intentional triage changes.
+
 > These checks are **not** a security audit and provide no guarantees. They catch
 > structural inconsistencies, nothing more.
 
