@@ -83,6 +83,12 @@ enum Command {
         /// Baseline suppression file (`.json`, `.yml`/`.yaml`, or `.toml`).
         #[arg(long, value_name = "FILE", requires = "security")]
         baseline: Option<PathBuf>,
+        /// Run only the listed audit rules (repeatable; requires `--security`).
+        #[arg(long = "rule", value_name = "ID", requires = "security")]
+        rule: Vec<String>,
+        /// Skip the listed audit rules (repeatable; requires `--security`).
+        #[arg(long = "ignore-rule", value_name = "ID", requires = "security")]
+        ignore_rule: Vec<String>,
     },
     /// Inspect the contract specification embedded in a WASM artifact.
     Spec {
@@ -668,16 +674,28 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             security,
             dump_section,
             baseline,
+            rule,
+            ignore_rule,
         } => {
             let bytes = load_wasm_input(wasm)?;
             let report = observatory_wasm::inspect(&bytes)?;
             let interface = ContractInterface::from_wasm(&bytes).ok();
-            let mut audit = observatory_audit::audit_artifact_with_config(&report, &project.audit)?;
+            let rule_filter = observatory_audit::RuleFilter {
+                include: rule.clone(),
+                ignore: ignore_rule.clone(),
+            };
+            let (audit_config, filter_metadata) = if rule_filter.is_empty() {
+                (project.audit.clone(), None)
+            } else {
+                let (config, metadata) = project.audit.resolve_rule_filter(&rule_filter)?;
+                (config, Some(metadata))
+            };
+            let mut audit = observatory_audit::audit_artifact_with_config(&report, &audit_config)?;
             if *security {
                 if let Some(interface) = &interface {
                     audit = audit.merge(observatory_audit::audit_interface_with_config(
                         interface,
-                        &project.audit,
+                        &audit_config,
                     )?);
                 }
             }
@@ -698,6 +716,9 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                         audit = comparison.report;
                     }
                 }
+            }
+            if let Some(metadata) = filter_metadata {
+                audit = audit.with_rule_filter(metadata);
             }
             if format == OutputFormat::Sarif {
                 let document = observatory_audit::to_sarif(&audit);
